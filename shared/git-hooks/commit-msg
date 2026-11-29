@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Refuse a merge commit onto a branch that must stay linear, a Claude trailer, and a version
-# bump line that is not the last line, then run the repo's own commit-msg. git runs this for
+# Refuse a merge commit onto a branch that must stay linear and a Claude trailer, then run
+# the repo's own commit-msg. git runs this for
 # every commit that writes a message: -m, -F, --amend, an editor, and the commit a merge makes,
 # conflicted or not. A squash merge leaves no MERGE_HEAD, so it passes.
 #
-# A branch must stay linear when it is main or master, when HEAD is detached (no branch to
-# judge), or when origin is on GitHub and GitHub's rules for the branch include
-# required_linear_history. A failed lookup refuses: it cannot show the branch is free to merge.
+# A branch must stay linear when HEAD is detached (no branch to judge), or when origin is on
+# GitHub and GitHub's rules for the branch include required_linear_history. main may take a
+# merge commit: a branch lands there merged, as in the Linux kernel, never rewritten. A failed lookup refuses: it cannot show the branch is free to merge.
 dir="$(dirname "$0")"
 
 refuse_merge() {
@@ -24,9 +24,6 @@ github_repo() {
 
 if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
     branch="$(git symbolic-ref -q --short HEAD)" || refuse_merge "HEAD is detached"
-    case "$branch" in
-        main | master) refuse_merge "$branch stays linear" ;;
-    esac
     if repo="$(github_repo "$(git remote get-url origin 2>/dev/null)")"; then
         rules="$(gh api "repos/$repo/rules/branches/$branch" \
             --jq '[.[] | select(.type == "required_linear_history")] | length' 2>&1)" \
@@ -39,11 +36,6 @@ fi
 msg="$(git stripspace --strip-comments <"$1")"
 if grep -qiE '^(Co-Authored-By:.*(Claude|anthropic\.com)|Claude-Session:)' <<<"$msg"; then
     echo "commit-msg: refusing a Claude trailer (Co-Authored-By: Claude, Claude-Session:); the owner's rule overrides the harness" >&2
-    exit 1
-fi
-if grep -qE '^Bump version to ' <<<"$msg" \
-        && ! tail -n 1 <<<"$msg" | grep -qE '^Bump version to [0-9]+\.[0-9]+\.[0-9]+\.$'; then
-    echo "commit-msg: 'Bump version to X.Y.Z.' must be the last line of the message" >&2
     exit 1
 fi
 

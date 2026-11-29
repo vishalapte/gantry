@@ -138,9 +138,8 @@ the repo's own hook, so pre-commit and the rest keep working.
 ### Commits
 
 - In any repo, a commit an agent makes is refused when it carries a `Co-Authored-By: Claude`
-  or `Claude-Session:` trailer, or has a `Bump version to X.Y.Z.` line that is not the
-  message's last line.
-- A merge commit is refused on `main`, on `master`, on a detached HEAD, and on a branch whose
+  or `Claude-Session:` trailer.
+- A merge commit is refused on a detached HEAD and on a branch whose
   `origin` is on GitHub and whose GitHub rules include `required_linear_history` (read with
   `gh api repos/<owner>/<repo>/rules/branches/<branch>`). When that lookup fails, the merge
   is refused too. Any other branch may take a merge commit.

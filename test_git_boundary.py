@@ -147,7 +147,7 @@ class GitBoundary(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", "w")
 
 
-    # --- commit-msg: no merge commits, no Claude trailers, the bump line last
+    # --- commit-msg: no merge commits where history stays linear, no Claude trailers
 
     def commit(self, message):
         return self.git("commit", "-q", "--allow-empty", "-m", message, check=False)
@@ -163,17 +163,6 @@ class GitBoundary(unittest.TestCase):
 
     def test_other_co_author_passes(self):
         self.assertEqual(self.commit("feat: x\n\nCo-Authored-By: Ann <ann@example.com>").returncode, 0)
-
-    def test_bump_line_must_be_last(self):
-        out = self.commit("feat: x\n\nBump version to 1.2.0.\n\nRefs: #4")
-        self.assertNotEqual(out.returncode, 0)
-        self.assertIn("must be the last line", out.stderr)
-
-    def test_bump_line_last_passes(self):
-        for message in ("feat: x\n\nBump version to 1.2.0.", "feat: x\n\nBump version to 1.2.0.\n\n\n",
-                        "feat: x\n\nRefs: #4\n\nBump version to 1.2.0."):
-            with self.subTest(message=message):
-                self.assertEqual(self.commit(message).returncode, 0)
 
     def branches(self):
         """main and f, each one commit past their shared base, touching different files."""
@@ -207,17 +196,17 @@ class GitBoundary(unittest.TestCase):
         gh.chmod(0o755)
         self.env["PATH"] = f"{bin_dir}:{self.env['PATH']}"
 
-    def test_merge_commit_refused_on_main_and_master(self):
+    def test_merge_commit_allowed_on_main_and_master(self):
         self.branches()
+        base = self.head().strip()
         for branch in ("main", "master"):
             with self.subTest(branch=branch):
-                self.git("checkout", "-q", "-B", branch, "main")
-                before = self.head()
-                out = self.merge(None)
-                self.assertNotEqual(out.returncode, 0)
-                self.assertIn(f"refusing a merge commit: {branch} stays linear", out.stderr)
-                self.assertEqual(self.head(), before)
-                self.git("merge", "--abort")
+                self.git("checkout", "-q", "-B", branch, base)
+                self.assertEqual(self.merge(None).returncode, 0)
+                self.assertEqual(self.parents(), 2)
+
+    def test_a_bump_line_is_not_judged(self):
+        self.assertEqual(self.commit("feat: x\n\nBump version to 1.2.0.\n\nRefs: #4").returncode, 0)
 
     def test_merge_commit_refused_on_a_detached_head(self):
         self.branches()
