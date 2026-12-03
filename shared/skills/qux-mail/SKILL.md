@@ -91,7 +91,7 @@ matches whole. A flag is its field's query (`--from X` is `from:(X)`), so the fl
 11. Change nothing yourself: the verb is read-only, and a DNS change is the owner's.
 12. IF the exit code is 2, THEN report the refusal message; do not work around it.
 
-**Why:** the reports are the messages whose To header names a dmarc@ address, on any domain;
+**Why:** the reports are the messages whose To header names a dmarc@ or dmarc+<tag>@ address, on any domain;
 a report sent to any other address is not read. A threat is a sender that failed DMARC while using the domain and that the owner can act on: "high"
 when a receiver delivered it, "low" when the same IP also passed (a legitimate sender failing some
 of the time, such as a forward). A stranger whose every message was quarantined or rejected is the

@@ -5,6 +5,11 @@ All notable changes to this configuration are recorded here, in the style of
 
 ## [Unreleased]
 
+### Fixed
+- **qux-mail-dmarc reads reports sent to dmarc+tag@.** A report whose To header names a
+  `dmarc+<tag>@` address, such as `dmarc+gfinfra@enine.com`, is read like one sent to `dmarc@`;
+  before, only the bare local part `dmarc` matched, and every plus-tagged report was skipped.
+
 ## 0.25.0 - 2026-11-27
 
 ### Changed

@@ -5,7 +5,8 @@ Two kinds of report reach a domain's owner. An aggregate report (RFC 7489 sectio
 messages it sent as the domain, and whether DKIM and SPF passed and aligned. A failure report
 (RFC 6591, the `ruf` address) is one message that failed, as a multipart/report with a
 message/feedback-report part. The reports are the messages whose To header names a dmarc@
-address, on any domain; each is read for what it holds, and no other message is opened.
+or dmarc+<tag>@ address, on any domain; each is read for what it holds, and no other message
+is opened.
 
 The analysis puts threats first: senders that failed DMARC while using the domain and were
 delivered, or the domain's own senders failing. A stranger whose every message was quarantined
@@ -39,7 +40,8 @@ RECENT_DAYS = 30  # a failure this many days before today, or fewer, is recent
 QUIET_DAYS = 60  # a domain with no report for longer than this has lost its monitoring, and
 # a hole whose newest evidence is older than this is not reported: it may long since be fixed
 
-DMARC_LOCAL = "dmarc"  # the local part of the address a report is sent to: dmarc@<any domain>
+# the local part of the address a report is sent to: dmarc@ or dmarc+<tag>@, on any domain
+_DMARC_LOCAL = re.compile(r"dmarc(?:\+[a-z0-9_]+)?")
 _DMARC_WORD = re.compile(r"(?<![a-z])dmarc", re.I)  # not Landmarc
 
 
@@ -47,12 +49,12 @@ _DMARC_WORD = re.compile(r"(?<![a-z])dmarc", re.I)  # not Landmarc
 # finding reports
 # --------------------------------------------------------------------------- #
 def sent_to_dmarc(head: bytes) -> bool:
-    """Whether a message's To header names a dmarc@ address, on any domain.
+    """Whether a message's To header names a dmarc@ or dmarc+<tag>@ address, on any domain.
 
     Read from the header block's bytes, so a message sent elsewhere is skipped without a parse.
     """
     to = b", ".join(header_values(head.lower(), (b"to",))).decode("latin-1")
-    return any(addr.partition("@")[0].strip() == DMARC_LOCAL
+    return any(_DMARC_LOCAL.fullmatch(addr.partition("@")[0].strip())
                for _, addr in getaddresses([to]) if "@" in addr)
 
 

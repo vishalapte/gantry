@@ -353,7 +353,7 @@ drafted; SES sets the Date.
 
 ### DMARC
 
-`dmarc` reads the messages whose To header names a dmarc@ address, on any domain, for what each
+`dmarc` reads the messages whose To header names a dmarc@ or dmarc+<tag>@ address, on any domain, for what each
 holds; a report sent to any other address, such as security@, is not read.
 An aggregate report (RFC 7489) is XML, zipped, gzipped or bare, read from its bytes whatever its label says; a
 failure report (RFC 6591) is a multipart/report with a `message/feedback-report` part. A

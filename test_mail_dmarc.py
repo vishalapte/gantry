@@ -168,8 +168,20 @@ class FindingReports(DmarcCase):
         result = self.scan()
         self.assertEqual((result["candidates"], result["stats"]["total"]["reports"]), (1, 1))
 
+    def test_a_report_sent_to_a_dmarc_plus_tag_address_is_read(self):
+        for to in ("dmarc+gfinfra@example.org", "DMARC+Ops_2@example.net"):
+            with self.subTest(to=to):
+                raw = message("Report Domain: example.org", attach=gzip.compress(
+                    report_xml(records=[("192.0.2.1", 1, "none", "pass", "pass", D)], rid=to)))
+                raw = raw.replace(b"To: dmarc@example.org", b"To: " + to.encode(), 1)
+                self.put(raw, name=to.partition("@")[0])
+        result = self.scan()
+        self.assertEqual((result["candidates"], result["stats"]["total"]["reports"]), (2, 2))
+
     def test_a_report_sent_to_another_address_is_not_read(self):
-        for to in ("security@example.org", "admin@dmarc.example.org", "notdmarc@example.org"):
+        for to in ("security@example.org", "admin@dmarc.example.org", "notdmarc@example.org",
+                   "dmarc+@example.org", "dmarcx+a@example.org", "notdmarc+a@example.org",
+                   "dmarc+a.b@example.org"):
             with self.subTest(to=to):
                 raw = message("Report Domain: example.org", attach=gzip.compress(
                     report_xml(records=[("192.0.2.1", 1, "none", "pass", "pass", D)])))

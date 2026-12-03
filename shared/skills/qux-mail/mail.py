@@ -54,8 +54,8 @@ Verbs
   send     with N, show draft N as it will go; with N --apply, send it through SES. With message
            args and no N, run draft first, then show the new draft. --apply takes only a draft
            number, so what goes out is the draft that was shown
-  dmarc    read the DMARC reports in the store, the mail sent to dmarc@ (aggregate XML zipped,
-           gzipped or bare; RFC 6591 failure reports), and rank them: threats (failed DMARC and
+  dmarc    read the DMARC reports in the store, the mail sent to dmarc@ or dmarc+<tag>@
+           (aggregate XML zipped, gzipped or bare; RFC 6591 failure reports), and rank them: threats (failed DMARC and
            delivered, or a sender that also passes), holes (p=none, pct below 100, sp=none,
            senders passing on SPF alone, domains whose reports stopped), then statistics, which
            count the blocked attempts; read-only
