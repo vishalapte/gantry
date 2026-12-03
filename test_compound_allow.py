@@ -71,6 +71,7 @@ PARSER_APPROVED = [
     (f"{A} 'a && b > c $(d)' && {B}", "inside single quotes, `&&`, `>` and `$(` are text"),
     (f'{A} "it\'s here" && {B}', "an apostrophe inside double quotes is text"),
     (f"{A} # && {NOT_ALLOWED}", "a `#` that starts a word begins a comment, which never runs"),
+    (f"{A} '$x {{a,b}}' && {B}", "inside single quotes, `$` and braces are text"),
 ]
 
 PARSER_LEFT_TO_CLAUDE_CODE = [
@@ -92,6 +93,9 @@ PARSER_LEFT_TO_CLAUDE_CODE = [
     (f"{A} a\\ #b; {NOT_ALLOWED}", "`\\ ` makes the space part of the word, so this `#` is inside it"),
     (f"{A} ${{#x}}; {NOT_ALLOWED}", "`${#x}` is a length, not a comment"),
     (f"{A} it's && {B}", "the quote is never closed"),
+    (f"{A} $x && {B}", "`$x` becomes words the rules never saw"),
+    (f'{A} "$x" && {B}', "`$x` still expands inside double quotes"),
+    (f"{A} {{a,b}} && {B}", "a brace expansion becomes words the rules never saw"),
 ]
 
 

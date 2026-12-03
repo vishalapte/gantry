@@ -90,6 +90,40 @@ class Guard(unittest.TestCase):
                 self.assertEqual(pi(command), "ask")
         self.assertEqual(pi("git commit -n -m y"), "deny", "-n skips the hooks")
 
+    def test_an_allow_rule_covers_only_the_command_it_names(self):
+        # A glob's `*` spans words, so an allowed tool's dangerous options ask, and nothing may
+        # sit between `git -C <dir>` and the subcommand an allow rule names.
+        for command in ("git -C a -C b commit -m x", "git diff", "git log --oneline -3",
+                        "git status --short", "find . -name '*.py'", "git log @{u}..HEAD"):
+            with self.subTest(command=command):
+                self.assertEqual(pi(command), "allow")
+        for command in ("git -C . clean -fdx commit", "git -C . -c alias.x=!true x commit",
+                        "git -c core.hookspath=/dev/null commit -m x", "git --config-env=a=B commit",
+                        "find . -delete", "find . -exec rm {} +", "find . -execdir true {} +",
+                        "find . -fprint out", "find . -fls out", "find . -ok rm {} +",
+                        "pylint --init-hook=x a.py", "git difftool -y -x true HEAD~1",
+                        "git diff --output=README.md", "git log --output=x -1",
+                        "git commit-tree HEAD^{tree} -m x"):
+            with self.subTest(command=command):
+                self.assertEqual(pi(command), "ask")
+
+    def test_every_spelling_that_skips_the_hooks_is_denied(self):
+        for command in ("git commit --no-veri -m x", "git -C . commit --no-verif -m x",
+                        "git send-pack origin HEAD:refs/heads/x", "git commit -n -m y"):
+            with self.subTest(command=command):
+                self.assertEqual(pi(command), "deny")
+
+    def test_text_the_shell_expands_is_unreadable(self):
+        # Read literally, these pass the rules; bash turns each into something else.
+        for command in ("git commit {-n,-q} -m x", "git commit $'-\\x6e' -m x",
+                        "git commit ${u:--n} -m x", "git diff $X", 'git commit -m "costs $5"',
+                        "find . -del{ete,} "):
+            with self.subTest(command=command):
+                self.assertEqual(pi(command), "ask")
+        for command in ("git commit -m 'a $b {c,d}'", 'git commit -m "a \\$b"'):
+            with self.subTest(command=command):
+                self.assertEqual(pi(command), "allow")
+
     def test_every_push_is_denied(self):
         for command in ("git push", "git push origin feat/x", "git push -u origin HEAD",
                         "git -C ../wt push", "git -c push.default=current push",

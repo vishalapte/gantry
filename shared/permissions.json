@@ -4,9 +4,9 @@
     "grep *",
     "wc *",
     "ls *",
-    "git status*",
-    "git diff*",
-    "git log*",
+    "git status *",
+    "git diff *",
+    "git log *",
     "pylint *",
     "python -m pylint *",
     "python -m black --check *",
@@ -15,8 +15,7 @@
     ".venv/bin/python manage.py *",
     ".venv/bin/python server/manage.py *",
     "source .venv/bin/activate",
-    "git commit*",
-    "git -C * commit*"
+    "git commit *"
   ],
   "ask": [
     "git commit *--am*",
@@ -84,7 +83,19 @@
     "git -C * fetch *+*",
     "git -C * fetch *--force*",
     "git -C * fetch -f*",
-    "git -C * fetch * -f*"
+    "git -C * fetch * -f*",
+    "find *-delete*",
+    "find *-exec*",
+    "find *-ok*",
+    "find *-fprint*",
+    "find *-fls*",
+    "pylint *--init-hook*",
+    "python -m pylint *--init-hook*",
+    "git diff *--output*",
+    "git log *--output*",
+    "git -c *",
+    "git -C * -c *",
+    "*--config-env*"
   ],
   "deny": [
     "*manage.py flush*",
@@ -102,7 +113,8 @@
     "*gh api* --field*",
     "*gh api* --raw-field*",
     "*gh api* --input*",
-    "*--no-verify*",
+    "*--no-veri*",
+    "*send-pack*",
     "*core.hooksPath*",
     "*GIT_CONFIG_*",
     "gh gist create*",

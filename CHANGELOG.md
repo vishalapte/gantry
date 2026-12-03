@@ -6,6 +6,16 @@ All notable changes to this configuration are recorded here, in the style of
 ## [Unreleased]
 
 ### Fixed
+- **The shell-command guard runs only what an allow rule names.** An allow glob's `*` matched
+  any words, so an allowed tool's options, or words between `git -C <dir>` and `commit`, ran
+  without asking. The matcher now reads `git -C <dir> <subcommand>` as `git <subcommand>`;
+  `find` with `-delete`, `-exec`, `-ok`, `-fprint` or `-fls`, `pylint --init-hook`, `--output`
+  on `git diff` and `git log`, and any git config override ask; `git commit *`, `git diff *`,
+  `git log *` and `git status *` gained the space that keeps them off other subcommands.
+- **The guard treats text the shell expands as unreadable.** A `$` expansion or a brace
+  expansion is no longer matched as written; such a command asks, or is denied when a deny glob
+  appears in it. `--no-verify` is denied in every shorter spelling git accepts, and
+  `git send-pack` is denied.
 - **qux-mail-dmarc reads reports sent to dmarc+tag@.** A report whose To header names a
   `dmarc+<tag>@` address, such as `dmarc+gfinfra@enine.com`, is read like one sent to `dmarc@`;
   before, only the bare local part `dmarc` matched, and every plus-tagged report was skipped.

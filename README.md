@@ -102,7 +102,15 @@ status line and UI preferences. Each harness keeps the rules its own way:
   (`pi -p`) it blocks what it would ask, and it blocks when the guard cannot run.
 
 `shared/hooks/permissions.py` is the one matcher behind `guard.py` and Claude Code's
-compound-command hook; `test_guard.py` holds what each rule must answer.
+compound-command hook; `test_guard.py` holds what each rule must answer. It reads
+`git -C <dir> <subcommand>` as `git <subcommand>`, and it treats a command it cannot read as
+written (a `$` or brace expansion, `$(...)`, a subshell, a file redirect) as unreadable: denied
+when a deny glob appears in its text, asked otherwise.
+
+A glob's `*` matches any text, spaces included, so an `allow` glob covers every argument a
+command takes. The tools in `allow` run without asking only in their read-only form: `find`
+with `-delete`, `-exec`, `-ok`, `-fprint` or `-fls`, `pylint --init-hook`, and `--output` on
+`git diff` or `git log` ask, as does any git config override (`git -c`, `--config-env`).
 
 ### Git hooks
 
@@ -115,11 +123,14 @@ the repo's own hook, so pre-commit and the rest keep working.
 
 ### Commits and pushes
 
-- `git commit` runs without asking. `--amend`, and each shorter spelling of it git accepts
-  (`--am`, `--ame`, `--amen`), asks. `-n` and `--no-verify` skip the hooks, so they are denied.
+- `git commit` and `git -C <dir> commit` run without asking. `--amend`, and each shorter
+  spelling of it git accepts (`--am`, `--ame`, `--amen`), asks. `-n` and `--no-verify` (with
+  its shorter spellings) skip the hooks, so they are denied. A short-option cluster holding
+  `n`, such as `-qn`, is not caught: no glob can tell it from `--no-edit`, and the commit stays
+  local until you push.
 - An agent never pushes. `shared/permissions.json` denies `git push` in every spelling it can
   read (`git -C <dir> push`, `git -c <key>=<value> push`, `env git push`, `bash -c "git push"`),
-  and `gh repo sync`. The pre-push hook refuses every push the rules miss, such as a git alias
+  `git send-pack`, which pushes without the pre-push hook, and `gh repo sync`. The pre-push hook refuses every push the rules miss, such as a git alias
   or a script. A side effect: a command whose text holds ` git push`, such as a grep for it or
   a commit message naming it, is denied too.
 - Until the block is lifted, the hook's older checks are not reached: a push went only to a
@@ -153,7 +164,8 @@ the repo's own hook, so pre-commit and the rest keep working.
 Claude Code asks before `a && b` or `a | b` even when each part is allowed.
 `claude/hooks/compound-command-allow.py` approves such a command when every part matches an
 `allow` rule and none matches an `ask` or `deny` rule; otherwise it stays silent and Claude
-Code decides as usual. It never approves a part it cannot see, such as `$(...)`. When
+Code decides as usual. It never approves a part it cannot see, such as `$(...)` or a `$`
+expansion. When
 `~/.gantry/hooks/permissions.py` is missing it stays silent too.
 
 ### Plan mode

@@ -14,12 +14,28 @@ SPLIT = {"&&", "||", ";", "|", "&", "|&", "\n"}
 HARMLESS = {(">&", "1"), (">&", "2"), (">", "/dev/null"), (">>", "/dev/null")}
 
 
-def without_comments(cmd):
-    """cmd with its comments cut, or None when it runs a command substitution.
+def expands(cmd, i, double):
+    """Whether the shell turns the text at cmd[i] into something else before the command runs.
 
-    shlex drops quotes, so the two things that depend on them are read here first. A `#`
-    starts a comment only at the start of an unquoted word, so `a#b`, `"#"` and `${#x}` are
-    text. `$(` or a backtick runs a command unless it is single-quoted or escaped.
+    `$` followed by a name, `{`, `'` or `"` is a parameter expansion or a quoting the matcher
+    would read literally; an unquoted `{a,b}` or `{a..b}` is a brace expansion.
+    """
+    if cmd[i] == "$":
+        follow = cmd[i + 1:i + 2]
+        return bool(follow) and (follow.isalnum() or follow in "_{'\"@*#?$!-")
+    if cmd[i] == "{" and not double:
+        close = cmd.find("}", i)
+        return close > i and ("," in cmd[i:close] or ".." in cmd[i:close])
+    return False
+
+
+def without_comments(cmd):
+    """cmd with its comments cut, or None when the shell would run or expand part of it.
+
+    shlex drops quotes, so the things that depend on them are read here first. A `#` starts a
+    comment only at the start of an unquoted word, so `a#b` and `"#"` are text. `$(` or a
+    backtick runs a command, and a `$` expansion or a brace expansion changes the words, unless
+    single-quoted or escaped; any of them makes the command unreadable.
     """
     out, single, double, word_start, i = [], False, False, True, 0
     while i < len(cmd):
@@ -30,7 +46,7 @@ def without_comments(cmd):
             out.append(cmd[i:i + 2])
             i, word_start = i + 2, False
             continue
-        elif c == "`" or cmd.startswith("$(", i):
+        elif c == "`" or cmd.startswith("$(", i) or expands(cmd, i, double):
             return None
         elif double:
             double = c != '"'
@@ -49,8 +65,9 @@ def without_comments(cmd):
 def parts(cmd):
     """The command split at its operators, or None when it is not sure what would run.
 
-    Unsure means a command substitution, a subshell, a file redirect other than HARMLESS, a
-    heredoc, or an unclosed quote.
+    Unsure means a command substitution, a `$` or brace expansion, a subshell, a file redirect
+    other than HARMLESS, a heredoc, or an unclosed quote. `git -C <dir>` is dropped from each
+    part (without_git_dir).
     """
     cmd = without_comments(cmd)
     if cmd is None:
@@ -74,7 +91,15 @@ def parts(cmd):
         else:
             words.append(token)
     found.append(words)
-    return [" ".join(w) for w in found if w]
+    return [" ".join(without_git_dir(w)) for w in found if w]
+
+
+def without_git_dir(words):
+    """`git -C <dir> ...` read as `git ...`, so a rule for `git commit *` covers it and a glob
+    never needs a `*` between `-C` and the subcommand, which would match any words there."""
+    while len(words) > 3 and words[0] == "git" and words[1] == "-C":
+        words = [words[0]] + words[3:]
+    return words
 
 
 def matches(part, patterns):
@@ -96,8 +121,8 @@ def load(path):
 def classify(command, allow, ask, deny):
     """("deny" | "ask" | "allow", reason) for `command`. Deny wins over ask, ask over allow.
 
-    A command whose parts cannot all be seen (a `$(...)`, a subshell, a file redirect, a
-    heredoc, an unclosed quote) is denied when a deny glob appears anywhere in its text, and
+    A command whose parts cannot all be seen (a `$(...)`, a `$` or brace expansion, a
+    subshell, a file redirect, a heredoc, an unclosed quote) is denied when a deny glob appears anywhere in its text, and
     asks otherwise. A command with no allow rule for every part asks.
     """
     split = parts(command)
