@@ -16,6 +16,9 @@ All notable changes to this configuration are recorded here, in the style of
   expansion is no longer matched as written; such a command asks, or is denied when a deny glob
   appears in it. `--no-verify` is denied in every shorter spelling git accepts, and
   `git send-pack` is denied.
+- **qux-mail `ingest` files every message inside the store.** The account folder comes from
+  the message's own recipient headers; anything but a plain `local@domain` now files under
+  `unknown/`, and a write that would land outside the store is refused.
 - **qux-mail-dmarc reads reports sent to dmarc+tag@.** A report whose To header names a
   `dmarc+<tag>@` address, such as `dmarc+gfinfra@enine.com`, is read like one sent to `dmarc@`;
   before, only the bare local part `dmarc` matched, and every plus-tagged report was skipped.

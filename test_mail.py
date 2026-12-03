@@ -446,6 +446,19 @@ class Ingest(MailCase):
         self.assertEqual(target.read_bytes(), b"the stored copy")
         self.assertTrue(src.exists())
 
+    def test_a_recipient_that_is_not_a_plain_address_files_under_unknown_inside_the_store(self):
+        # The account folder comes from the message's own headers, which anyone can write.
+        for n, to in enumerate(("../out/pwn@example.org", "..", "/abs/pwn@example.org",
+                                "a\\b@example.org", ".hidden@example.org")):
+            with self.subTest(to=to):
+                src = self.tmp / f"hostile{n}.eml"
+                src.write_bytes(eml("eve@example.net", to, msgid=f"h{n}@example.net"))
+                info = self.ingest(src)
+                self.assertEqual(info["action"], "filed")
+                self.assertEqual(info["account"], store.UNKNOWN_ACCOUNT)
+                self.assertTrue(Path(info["path"]).resolve().is_relative_to(self.root.resolve()))
+        self.assertFalse((self.tmp / "out").exists())
+
     def test_a_missing_file_is_skipped_and_exits_1(self):
         code, _, err = self.run_cli("ingest", str(self.tmp / "nope.eml"), "--apply")
         self.assertEqual(code, 1)

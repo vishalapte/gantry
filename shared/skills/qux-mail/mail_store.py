@@ -23,6 +23,7 @@ import email.utils
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 from datetime import datetime, timezone
@@ -34,6 +35,9 @@ from mail_eml import LEGACY_ARCHIVE, UNMIGRATED, header_values, read_head, store
 
 # Account partition when no delivery recipient can be read off the headers.
 UNKNOWN_ACCOUNT = "unknown"
+# An account is a folder name, so only a plain address may become one; nothing that can
+# climb out of the store (`..`, `/`, `\`) or hide (a leading dot).
+ACCOUNT_NAME = re.compile(r"[a-z0-9_%+-][a-z0-9._%+-]*@[a-z0-9-][a-z0-9.-]*")
 
 
 class Refusal(Exception):
@@ -139,11 +143,15 @@ def _is_owner(addr, owners):
 
 
 def _canonical_account(addr):
-    """Lowercase the address and drop a `+tag`, so tagged deliveries share one account."""
+    """Lowercase the address and drop a `+tag`, so tagged deliveries share one account.
+
+    UNKNOWN_ACCOUNT for anything but a plain local@domain (ACCOUNT_NAME): the address comes
+    from the message's own headers and becomes a folder under the store.
+    """
     addr = addr.strip().lower()
     local, _, domain = addr.partition("@")
-    local = local.split("+", 1)[0]
-    return f"{local}@{domain}" if domain else (local or UNKNOWN_ACCOUNT)
+    account = f"{local.split('+', 1)[0]}@{domain}"
+    return account if ACCOUNT_NAME.fullmatch(account) else UNKNOWN_ACCOUNT
 
 
 def account_of(msg, owners):
@@ -207,6 +215,8 @@ def ingest(src, *, store, identity, move=True, dry_run=False):
     mtime = datetime.fromtimestamp(src.stat().st_mtime, tz=timezone.utc)
     rel = message_relpath(msg, raw, owners, mtime)
     account_dir, dst = store / rel.parts[0], store / rel
+    if not dst.resolve().is_relative_to(store.resolve()):
+        raise Refusal(f"{src}: would file outside the store, at {dst}")
     _refuse_unmigrated(account_dir)
     msgid = normalize_message_id(_message_id_of(_header_block(raw)))
     info = {"src": str(src), "msgid": msgid, "account": rel.parts[0], "relpath": str(rel),
