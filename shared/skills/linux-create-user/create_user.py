@@ -350,12 +350,14 @@ def plan(args, state, keys):
 # --- apply ----------------------------------------------------------------------------
 
 
-def append_lines(path, words):
-    """Shell that appends one line per word (each already quoted) to `path`, first ending a last
-    line that has no newline."""
+def append_lines(path, words, user):
+    """Shell that appends one line per word (each already quoted) to `path` as `user`, first
+    ending a last line that has no newline. As `user`, not root: the account owns its home, so
+    a symlink it planted there reaches only what the account itself could write."""
+    as_user = f"sudo -u {user}"
     return [
-        f'if [ -s {path} ] && [ -n "$(tail -c1 {path})" ]; then echo >> {path}; fi',
-        f"printf '%s\\n' {' '.join(words)} >> {path}",
+        f'if [ -s {path} ] && [ -n "$({as_user} tail -c1 {path})" ]; then echo | {as_user} tee -a {path} >/dev/null; fi',
+        f"printf '%s\\n' {' '.join(words)} | {as_user} tee -a {path} >/dev/null",
     ]
 
 
@@ -374,7 +376,8 @@ def apply_script(args, rows, keys, state):
     out.append(f"home=$(getent passwd {name} | cut -d: -f6)")
     ssh_dir = '"$home/.ssh"'
     if todo & {"authorized_keys", "deploy key", "ssh alias"}:
-        out.append(f"install -d -m 700 -o {name} -g {name} {ssh_dir}")
+        # Everything under the home is written as the account, never as root (append_lines).
+        out.append(f"sudo -u {name} install -d -m 700 {ssh_dir}")
     if "sudo group" in todo:
         out.append(f"usermod -aG sudo {name}")
     if "sudoers" in todo:
@@ -388,8 +391,8 @@ def apply_script(args, rows, keys, state):
     if "authorized_keys" in todo:
         present = {key_id(line) for line in state["key"]}
         auth = '"$home/.ssh/authorized_keys"'
-        out += append_lines(auth, [q(k) for k in keys if key_id(k) not in present])
-        out += [f"chown {name}:{name} {auth}", f"chmod 600 {auth}"]
+        out += append_lines(auth, [q(k) for k in keys if key_id(k) not in present], name)
+        out.append(f"sudo -u {name} chmod 600 {auth}")
     if "deploy key" in todo:
         key = f'"$home/.ssh/id_ed25519_{args.deploy_key}"'
         comment = q(f"{args.deploy_key}@{state.get('hostname', 'host')}")
@@ -400,8 +403,8 @@ def apply_script(args, rows, keys, state):
         # name is letters, digits, _ and - (check()), so it needs no quoting of its own.
         block = [q(f"Host {args.deploy_key}.github.com"), q("    HostName github.com"), q("    User git"),
                  f'"    IdentityFile $home/.ssh/id_ed25519_{args.deploy_key}"', q("    IdentitiesOnly yes")]
-        out += append_lines(config, block)
-        out += [f"chown {name}:{name} {config}", f"chmod 600 {config}"]
+        out += append_lines(config, block, name)
+        out.append(f"sudo -u {name} chmod 600 {config}")
     return "\n".join(out) + "\n"
 
 

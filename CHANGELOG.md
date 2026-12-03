@@ -19,6 +19,10 @@ All notable changes to this configuration are recorded here, in the style of
 - **qux-mail `ingest` files every message inside the store.** The account folder comes from
   the message's own recipient headers; anything but a plain `local@domain` now files under
   `unknown/`, and a write that would land outside the store is refused.
+- **linux-create-user writes inside an account's home as that account.** `.ssh`,
+  `authorized_keys` and the ssh config are created and appended through `sudo -u <name>`, and
+  root no longer chowns them, so nothing the account placed in its home can steer a root write.
+  An account that cannot write its own home now fails the apply instead.
 - **qux-mail-dmarc reads reports sent to dmarc+tag@.** A report whose To header names a
   `dmarc+<tag>@` address, such as `dmarc+gfinfra@enine.com`, is read like one sent to `dmarc@`;
   before, only the bare local part `dmarc` matched, and every plus-tagged report was skipped.

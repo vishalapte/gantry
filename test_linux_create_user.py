@@ -39,6 +39,7 @@ class FakeHost:
         self.applied = []
         self.aliases = []
         self.logins = []
+        self.writers = []  # (account, path) for each append the apply script makes
 
     def ssh(self, host, user, script, alias=None):
         assert host == HOST
@@ -99,8 +100,12 @@ class FakeHost:
                 home = self.passwd[shlex.split(line.split("passwd ", 1)[1].split(" |")[0])[0]][2]
             elif words[:2] == ["printf", "%s\\n"] and words[-2] == ">":
                 tmp = words[2:-2]
-            elif words[:2] == ["printf", "%s\\n"] and words[-2] == ">>":
-                self.files[words[-1]] = self.files.get(words[-1], "") + "".join(w + "\n" for w in words[2:-2])
+            elif words[:2] == ["printf", "%s\\n"] and "|" in words:
+                bar = words.index("|")
+                user, rest = words[bar + 3], words[bar + 4:]
+                assert words[bar + 1:bar + 3] == ["sudo", "-u"] and rest[:2] == ["tee", "-a"], line
+                self.writers.append((user, rest[2]))
+                self.files[rest[2]] = self.files.get(rest[2], "") + "".join(w + "\n" for w in words[2:bar])
             elif words[:1] == ["install"] and "$tmp" in words:
                 assert "visudo -cqf \"$tmp\"" in script.split(line)[0], "visudo must check before install"
                 self.files[words[-1]] = "".join(w + "\n" for w in tmp)
@@ -201,6 +206,25 @@ class Person(Case):
         self.assertEqual(code, 1)
         self.assertIn("CONFLICT sudo group", out)
         self.assertEqual(self.host.applied, [])
+
+
+class HomeWrites(Case):
+    """Root never writes inside the account's home: a symlink the account planted there would
+    point root's write, or chown, at a file the account could not touch itself."""
+
+    def test_every_write_under_the_home_runs_as_the_account(self):
+        for name, args, wrote in (("alice", ["--github", "alice"], "authorized_keys"),
+                                  ("svc", ["--deploy-key", "app"], "config")):
+            with self.subTest(name=name):
+                code, out = self.run_script(HOST, name, *args, "--apply")
+                self.assertEqual(code, 0, out)
+                script = self.host.applied[-1]
+                self.assertNotIn("chown", script)
+                for line in script.splitlines():
+                    if "$home" in line and not line.startswith("home="):
+                        self.assertIn(f"sudo -u {name}", line)
+                self.assertIn((name, wrote), [(u, p.rsplit("/", 1)[1]) for u, p in self.host.writers])
+        self.assertEqual({user for user, _ in self.host.writers}, {"alice", "svc"})
 
 
 class Service(Case):
