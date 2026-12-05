@@ -95,8 +95,9 @@ status line and UI preferences. Each harness keeps the rules its own way:
 
 - **Claude Code** reads them as its own permission rules.
 - **Codex** runs in the `workspace-write` sandbox with `on-request` approvals: `.git` is
-  read-only and the network is off, so every git change, push and network call asks. Its
-  PreToolUse hook, `shared/hooks/guard.py --codex`, blocks what `deny` names.
+  read-only and the network is off, so every git change (a commit included) and every network
+  call asks. Its PreToolUse hook, `shared/hooks/guard.py --codex`, blocks what `deny` names,
+  every push among them.
 - **Pi** has no approvals of its own. `pi/gantry-guard.ts` sends each bash call to
   `guard.py --pi`: `deny` blocks, `allow` runs, anything else asks. With no screen to ask on
   (`pi -p`) it blocks what it would ask, and it blocks when the guard cannot run.

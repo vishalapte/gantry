@@ -244,5 +244,22 @@ class Install(unittest.TestCase):
         self.assertEqual(list(self.home.joinpath(".agents").rglob("__pycache__")), [])
 
 
+class AutoModePolicy(unittest.TestCase):
+    """The auto-mode policy text states the same commit and push rules as shared/AGENTS.md."""
+
+    def setUp(self):
+        settings = json.loads((ROOT / "claude" / "settings.json").read_text())
+        self.policy = "\n".join(settings["autoMode"]["environment"])
+
+    def test_a_commit_runs_and_every_push_is_the_owners(self):
+        self.assertIn("A commit runs; an amend asks.", self.policy)
+        self.assertIn("the agent never pushes", self.policy)
+
+    def test_no_push_is_named_as_an_action_that_asks(self):
+        self.assertNotIn("pushing a feature branch", self.policy)
+        self.assertNotIn("approves every commit", self.policy)
+        self.assertNotIn("before pushing", self.policy)
+
+
 if __name__ == "__main__":
     unittest.main()
