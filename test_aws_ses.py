@@ -264,13 +264,16 @@ class Configured(Run):
 
 
 class AtSes(Run):
-    def test_a_profile_ses_refuses_is_skipped(self):
+    def test_a_profile_ses_refuses_is_refused_even_on_a_matching_zone(self):
         fake = FakeSes(refuse="AccessDeniedException")
-        code, out = self.run_ses(fake, "--profile", "send-only", "--dkim", *TOKENS, zone=configured())
-        self.assertEqual(code, 0, out)
-        self.assertIn("SES: skipped (profile send-only: An error occurred (AccessDeniedException)", out)
-        self.assertIn(f"CONFIRMED: {D} (DNS only; SES not read)", out)
+        code, out = self.run_ses(fake, "--profile", "typo", "--apply", zone=configured())
+        self.assertEqual(code, 2, out)
+        self.assertIn(f"refused: SES: profile typo cannot read {D}'s identity: An error occurred "
+                      "(AccessDeniedException)", out)
+        self.assertNotIn("CONFIRMED", out)
+        self.assertNotIn("SES: skipped", out)
         self.assertEqual(fake.writes(), [])
+        self.assertEqual(self.apis.lookups, [])
 
     def test_a_missing_identity_is_planned_and_nothing_changes_in_a_dry_run(self):
         fake = FakeSes()
@@ -405,6 +408,43 @@ class Senders(Run):
         self.assertEqual(code, 0, out)
         self.assertIn(f"Sender config: no {self.senders}; nothing added (the file is never created)", out)
         self.assertFalse(self.senders.exists())
+
+
+class Boundary(Run):
+    """A domain, MAIL FROM or region that would break the sender config is refused before SES,
+    Porkbun or the sender config is touched."""
+
+    TEXT = '# Sending domains\n[defaults]\nregion = "us-east-1"\n'
+
+    def refused(self, *argv, domain=D):
+        self.senders.write_text(self.TEXT)
+        fake = FakeSes()
+        self.argv = lambda *rest: [self.argv0, domain, *rest]
+        code, out = self.run_ses(fake, "--profile", "admin", "--apply", *argv, zone=configured())
+        self.assertEqual(code, 2, out)
+        self.assertEqual(len(out.strip().splitlines()), 1, out)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(self.apis.lookups, [])
+        self.assertEqual(self.senders.read_text(), self.TEXT)
+        return out
+
+    def test_a_domain_with_a_quote_is_refused(self):
+        out = self.refused(domain='ex"ample.com')
+        self.assertIn("refused: the domain must be a host name", out)
+
+    def test_a_region_with_a_newline_is_refused(self):
+        out = self.refused("--region", 'us-east-2\nprofile = "x"')
+        self.assertIn("refused: the region must be an AWS region", out)
+
+    def test_a_bad_mail_from_is_refused(self):
+        out = self.refused("--mail-from", 'hermes"x')
+        self.assertIn("refused: MAIL FROM must be a host name", out)
+
+    def test_aws_region_shapes_are_accepted(self):
+        for region in ("us-east-1", "eu-south-1", "us-gov-east-1", "ap-southeast-4", "us-isob-east-1"):
+            self.assertTrue(ses.AWS_REGION.fullmatch(region), region)
+        for region in ("US-EAST-1", "us-east", "us-east-1\n", "us_east_1", ""):
+            self.assertFalse(ses.AWS_REGION.fullmatch(region), region)
 
 
 class PorkbunSkips(Porkbun):

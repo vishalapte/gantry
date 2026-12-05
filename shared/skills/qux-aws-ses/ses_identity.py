@@ -7,8 +7,8 @@
     ses_identity.py example.com                               # no AWS, no tokens: confirm what the zone holds
 
 At SES, with --profile: the domain's identity exists, its Easy DKIM signs with a 2048-bit key,
-and its MAIL FROM domain is hermes.<domain>. Without --profile, or when SES refuses the profile,
-that half is skipped and the run says so.
+and its MAIL FROM domain is hermes.<domain>. Without --profile that half is skipped and the run
+says so; with --profile, SES that cannot be read (a typo, a send-only profile) is a refusal.
 
 At Porkbun, the zone is read first, with porkbun.py's own client and credentials. Each record
 gets one row: DKIM (the three CNAMEs, as one set), the MAIL FROM MX, the MAIL FROM SPF, DMARC.
@@ -34,7 +34,9 @@ listed is flagged and its entry is never changed.
 
 Exit 0 every row CONFIRM and nothing pending at SES or in the sender config; 1 a CREATE or PROMPT
 row, or a change pending at SES or in the sender config, or SES holds DKIM that is not Easy DKIM;
-2 an ERROR row, or could not decide (a bad argument, an unreadable sender config, a Porkbun refusal).
+2 an ERROR row, or could not decide (a bad argument, an unreadable sender config, SES unreadable
+under --profile, a Porkbun refusal). A domain or MAIL FROM that is not a host name, or a region not
+in AWS's shape, is a bad argument: refused before SES, Porkbun or the sender config is touched.
 """
 
 import argparse
@@ -66,6 +68,10 @@ MAIL_FROM = "hermes"
 KEY_LENGTH = "RSA_2048_BIT"
 SPF = "v=spf1 include:amazonses.com -all"
 AWS_TOKEN = re.compile(r"[a-z0-9]{32}")
+# The same pattern as configure_eninesites.py's: lowercase labels, at least two, 253 at most.
+HOSTNAME = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}")
+# AWS's region shape, not a list: us-east-1, eu-south-1, us-gov-east-1, ap-southeast-4.
+AWS_REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]+")
 
 
 class Refusal(Exception):
@@ -106,7 +112,7 @@ def settings(args, known):
     """(region, MAIL FROM host) for the domain: the flags, else the sender config, else the defaults."""
     listed = known.get("domains", {}).get(args.domain, {})
     region = args.region or listed.get("region") or known.get("defaults", {}).get("region") or REGION
-    mail_from = args.mail_from or listed.get("mail_from") or MAIL_FROM
+    mail_from = (args.mail_from or listed.get("mail_from") or MAIL_FROM).strip().rstrip(".").lower()
     if not mail_from.endswith("." + args.domain):
         mail_from = f"{mail_from}.{args.domain}"
     return region, mail_from
@@ -191,8 +197,7 @@ def ses_half(args, region, mail_from):
     try:
         identity = ses.identity()
     except Refusal as err:
-        print(f"SES: skipped (profile {args.profile}: {err})")
-        return None, False, False
+        raise Refusal(f"SES: profile {args.profile} cannot read {args.domain}'s identity: {err}") from err
     rows = ses_plan(identity, mail_from)
     changes = [r for r in rows if r[0] in ("CREATE", "EDIT")]
     print(f"SES identity {args.domain} (profile {args.profile}, region {region}): {len(changes)} changes")
@@ -373,6 +378,8 @@ def add_sender(args, known, region, mail_from, path):
 
 def run(args):
     args.domain = args.domain.strip().rstrip(".").lower()
+    if not HOSTNAME.fullmatch(args.domain):
+        raise Refusal(f"the domain must be a host name: {args.domain!r}")
     if args.dmarc and not args.dmarc.lower().startswith("v=dmarc1"):
         raise Refusal(f"the record must start v=DMARC1: {args.dmarc}")
     if args.dkim and len(args.dkim) != 3:
@@ -380,6 +387,10 @@ def run(args):
     path = senders_path(args)
     known = senders(path)
     region, mail_from = settings(args, known)
+    if not HOSTNAME.fullmatch(mail_from):
+        raise Refusal(f"MAIL FROM must be a host name: {mail_from!r}")
+    if not isinstance(region, str) or not AWS_REGION.fullmatch(region):
+        raise Refusal(f"the region must be an AWS region (us-east-1): {region!r}")
 
     ses_tokens, pending, ses_read = ses_half(args, region, mail_from)
     tokens, error = given_tokens([t.lower() for t in ses_tokens or ()], [t.lower() for t in args.dkim or ()])

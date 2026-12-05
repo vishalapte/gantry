@@ -30,7 +30,10 @@ until `--apply` is added to them.
 ## Before the first run
 
 - The SES half needs an AWS CLI profile allowed to change SES in the domain's account. A
-  send-only profile cannot; the run then says "SES: skipped".
+  profile that cannot read the identity (a typo, a send-only profile) is refused with exit 2;
+  without `--profile` the run says "SES: skipped".
+- A domain or MAIL FROM that is not a host name, or a region not in AWS's shape (`us-east-1`),
+  is refused with exit 2 before SES, Porkbun or the sender config is touched.
 - Without a profile, pass SES's three Easy DKIM tokens with `--dkim`, from the identity's page.
   Without either, the DKIM row confirms the three the zone holds.
 - The zone is read with `~/.config/porkbun/credentials`, or `--account <name>` for another account.
