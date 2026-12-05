@@ -100,7 +100,9 @@ status line and UI preferences. Each harness keeps the rules its own way:
   every push among them.
 - **Pi** has no approvals of its own. `pi/gantry-guard.ts` sends each bash call to
   `guard.py --pi`: `deny` blocks, `allow` runs, anything else asks. With no screen to ask on
-  (`pi -p`) it blocks what it would ask, and it blocks when the guard cannot run.
+  (`pi -p`) it blocks what it would ask, and it blocks when the guard cannot run. When it
+  cannot load `~/.gantry/env.json` (missing, unreadable, bad JSON, or no `core.hooksPath` in
+  its `GIT_CONFIG_*`), it blocks every bash call and names the file and the error.
 
 `shared/hooks/permissions.py` is the one matcher behind `guard.py` and Claude Code's
 compound-command hook; `test_guard.py` holds what each rule must answer. It reads
@@ -551,6 +553,7 @@ user:
 |---|---|
 | `test_git_boundary`, `test_compound_allow`, `test_guard` | the push and commit hooks; the compound-command hook and the Codex/Pi guard against every rule in `shared/permissions.json` |
 | `test_install` | `./install` into a scratch home: Claude Code, Codex and Pi |
+| `test_pi_guard` | `pi/gantry-guard.ts` under `node`: an unloadable `env.json` blocks every bash call; skipped without Node 22.18 or later |
 | `test_porkbun`, `test_configure_domain_eninesites` | the Porkbun scripts, against a Porkbun fake |
 | `test_mail_configure`, `test_mail_configure_fastmail` | `mail.py configure`, against Porkbun and Forward Email fakes |
 | `test_porkbun_sandbox` | `porkbun.py` itself on Porkbun's sandbox, when `~/.config/porkbun/credentials.d/sandbox` holds a `pk1_sb_` key; skipped otherwise |
