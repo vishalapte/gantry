@@ -5,28 +5,6 @@ All notable changes to this configuration are recorded here, in the style of
 
 ## [Unreleased]
 
-### Fixed
-- **The shell-command guard runs only what an allow rule names.** An allow glob's `*` matched
-  any words, so an allowed tool's options, or words between `git -C <dir>` and `commit`, ran
-  without asking. The matcher now reads `git -C <dir> <subcommand>` as `git <subcommand>`;
-  `find` with `-delete`, `-exec`, `-ok`, `-fprint` or `-fls`, `pylint --init-hook`, `--output`
-  on `git diff` and `git log`, and any git config override ask; `git commit *`, `git diff *`,
-  `git log *` and `git status *` gained the space that keeps them off other subcommands.
-- **The guard treats text the shell expands as unreadable.** A `$` expansion or a brace
-  expansion is no longer matched as written; such a command asks, or is denied when a deny glob
-  appears in it. `--no-verify` is denied in every shorter spelling git accepts, and
-  `git send-pack` is denied.
-- **qux-mail `ingest` files every message inside the store.** The account folder comes from
-  the message's own recipient headers; anything but a plain `local@domain` now files under
-  `unknown/`, and a write that would land outside the store is refused.
-- **linux-create-user writes inside an account's home as that account.** `.ssh`,
-  `authorized_keys` and the ssh config are created and appended through `sudo -u <name>`, and
-  root no longer chowns them, so nothing the account placed in its home can steer a root write.
-  An account that cannot write its own home now fails the apply instead.
-- **qux-mail-dmarc reads reports sent to dmarc+tag@.** A report whose To header names a
-  `dmarc+<tag>@` address, such as `dmarc+gfinfra@enine.com`, is read like one sent to `dmarc@`;
-  before, only the bare local part `dmarc` matched, and every plus-tagged report was skipped.
-
 ## 0.25.0 - 2026-11-27
 
 ### Changed
