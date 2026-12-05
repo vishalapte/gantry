@@ -505,6 +505,32 @@ class Resolve(MailCase):
         self.assertIn("not found", err)
 
 
+class MissingStore(MailCase):
+    """A store path that names nothing is refused (exit 2) by resolve and pin, as search refuses
+    it, rather than read as a store that holds none of the ids."""
+
+    def assertRefused(self, *argv):
+        code, out, err = self.run_cli(*argv)
+        self.assertEqual((code, out), (2, ""), argv)
+        self.assertEqual(err, f"refused: no mail root at {self.root}\n", argv)
+
+    def test_resolve_refuses_a_missing_store(self):
+        self.assertFalse(self.root.exists())
+        self.assertRefused("resolve", MSGID)
+        with self.assertRaises(store.Refusal):
+            self.resolve_many([MSGID])
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "mail pin needs macOS chflags")
+    def test_pin_refuses_a_missing_store_in_every_mode(self):
+        for argv in (("pin", MSGID, "--check"), ("pin", MSGID), ("pin", MSGID, "--apply"),
+                     ("pin", "--unpin", MSGID)):
+            self.assertRefused(*argv)
+        self.assertFalse(self.root.exists())
+
+    def test_search_refuses_it_the_same_way(self):
+        self.assertRefused("search", "--subject", "x")
+
+
 class ResolveByHeader(MailCase):
     """The harvest names files another way: resolve finds a message by the Message-ID inside it."""
 

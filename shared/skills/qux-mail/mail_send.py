@@ -92,7 +92,13 @@ def sender_settings(from_header, senders):
     profile, region = entry.get("profile"), setting("region")
     if not profile or not region:
         raise Refusal(f"{domain} has no SES profile or region in {senders}")
-    return Sender(address, domain, str(profile), region, setting("bcc"), setting("reply_to"), setting("name"))
+    for key in ("bcc", "reply_to"):
+        if setting(key) is not None:
+            _checked_addresses(f"sender config {senders}: {key}", [setting(key)])
+    name = setting("name")
+    if name is not None and _line_break(name):
+        raise Refusal(f"sender config {senders}: name {name!r}: holds a line break")
+    return Sender(address, domain, str(profile), region, setting("bcc"), setting("reply_to"), name)
 
 
 def _bracketed(message_id):
@@ -136,6 +142,32 @@ def _thread(in_reply_to, sent, store):
 def _addresses(values):
     """The addr-specs in header values, each value possibly holding several."""
     return [addr for _, addr in email.utils.getaddresses(values) if addr]
+
+
+def _line_break(text):
+    """Whether `text` holds a line break: any character str.splitlines breaks on (CR, LF, NEL,
+    U+2028, U+2029 and the rest), the test the email policy itself makes."""
+    return text != "".join(text.splitlines())
+
+
+def _checked_addresses(where, values):
+    """The addr-specs in `values`, each value possibly holding several; a refusal naming `where`
+    the value came from (a flag, the sender config, a saved draft) when a value holds a line
+    break or anything that does not parse as local@domain, so nothing is dropped or kept
+    malformed without a word. Every sender and recipient address passes through here."""
+    found = []
+    for value in values:
+        if not isinstance(value, str):
+            raise Refusal(f"{where} {value!r}: not an address")
+        if _line_break(value):
+            raise Refusal(f"{where} {value!r}: holds a line break")
+        parsed = [addr for _, addr in email.utils.getaddresses([value])]
+        for addr in parsed:
+            local, at, domain = addr.rpartition("@")
+            if not (at and local and domain):
+                raise Refusal(f"{where} {value!r}: not an address")
+        found += parsed
+    return found
 
 
 def _make_private_dir(path):
@@ -196,22 +228,51 @@ def _write_meta(drafts, number, meta):
     _write_private(_meta_path(drafts, number), (json.dumps(meta, indent=2) + "\n").encode())
 
 
+def _check_draft(drafts, number, meta, message):
+    """Refuse draft `number` when an address in its sidecar or its headers fails the check:
+    the sidecar's destinations are what SES sends to, and its From header is the sender."""
+    where = f"draft {number} {_meta_path(drafts, number)}"
+    if len(_checked_addresses(f"{where}: from", [meta.get("from")])) != 1:
+        raise Refusal(f"{where}: from {meta.get('from')!r}: holds more than one address")
+    for field in ("to", "cc", "bcc"):
+        values = meta.get(field)
+        _checked_addresses(f"{where}: {field}", values if isinstance(values, list) else [values])
+    where = f"draft {number} {_eml_path(drafts, number)}"
+    for name in ("From", "To", "Cc", "Reply-To"):
+        _checked_addresses(f"{where}: {name}", [str(v) for v in message.get_all(name, [])])
+
+
+def _shown(value):
+    """A sidecar destination as a list of text, whatever a hand edit left there."""
+    if value is None:
+        return []
+    return [str(v) for v in value] if isinstance(value, list) else [str(value)]
+
+
 def draft(drafts, number):
-    """Draft `number` as data: its sidecar, its header block as stored, its text."""
+    """Draft `number` as data: its sidecar, its header block as stored, its text, and `problem`:
+    why it will not send (an address that fails the check), or None. A bad draft is still read,
+    so it can be listed, shown and fixed; apply refuses it."""
     meta = _meta(drafts, number)
     raw = _eml_path(drafts, number).read_bytes()
     message = BytesParser(policy=POLICY).parsebytes(raw)
+    try:
+        _check_draft(drafts, number, meta, message)
+        problem = None
+    except Refusal as exc:
+        problem = str(exc)
     head = raw.split(b"\r\n\r\n", 1)[0].decode("utf-8", errors="replace")
     body = message.get_body(("plain",))
     return {
         "number": number,
         "state": meta["state"],
-        "from": meta["from"],
+        "from": str(meta.get("from")),
         "profile": meta["profile"],
         "region": meta["region"],
-        "to": meta["to"],
-        "cc": meta["cc"],
-        "bcc": meta["bcc"],
+        "to": _shown(meta.get("to")),
+        "cc": _shown(meta.get("cc")),
+        "bcc": _shown(meta.get("bcc")),
+        "problem": problem,
         "subject": str(message["Subject"] or ""),
         "attachments": [str(p.get_filename()) for p in message.iter_attachments()],
         "path": str(_eml_path(drafts, number)),
@@ -227,12 +288,27 @@ def _read_file(path, flag):
         raise Refusal(f"{flag} {path}: {exc.strerror or exc}") from exc
 
 
+def _header(message, name, value):
+    """Set header `name`; a refusal when the email policy rejects the value (a CR or LF in it)."""
+    try:
+        message[name] = value
+    except ValueError as exc:
+        raise Refusal(f"{name} {value!r}: {exc}") from exc
+
+
 def build(*, senders, drafts, sent=None, store=None,  # pylint: disable=too-many-arguments,too-many-locals
           sender, to, cc, bcc, reply_to, subject, body, attach, in_reply_to):
     """Build the message, write it as the next draft number, and return that draft. `sent` and
     `store` are read only to thread a reply (`in_reply_to`)."""
     if not sender or not to or not subject or body is None:
         raise Refusal("a draft needs --from, --to, --subject and --body")
+    if len(_checked_addresses("--from", [sender])) != 1:
+        raise Refusal(f"--from {sender!r}: holds more than one address")
+    to_addrs, cc_addrs = _checked_addresses("--to", to), _checked_addresses("--cc", cc)
+    bcc_given = _checked_addresses("--bcc", bcc)
+    _checked_addresses("--reply-to", reply_to)
+    if in_reply_to and _line_break(in_reply_to):
+        raise Refusal(f"--in-reply-to {in_reply_to!r}: holds a line break")
     config = sender_settings(sender, senders)
     try:
         text = _read_file(body, "--body").decode("utf-8")
@@ -240,30 +316,29 @@ def build(*, senders, drafts, sent=None, store=None,  # pylint: disable=too-many
         raise Refusal(f"--body {body} is not UTF-8 text") from exc
     message = EmailMessage(policy=POLICY)
     shown, _ = email.utils.parseaddr(sender)
-    message["From"] = sender if shown or not config.name else email.utils.formataddr((config.name, config.address))
-    message["To"] = ", ".join(to)
+    named = sender if shown or not config.name else email.utils.formataddr((config.name, config.address))
+    message["From"] = named  # --from and the config name are checked above, as Reply-To is
+    message["To"] = ", ".join(to)  # checked above, as Cc is
     if cc:
         message["Cc"] = ", ".join(cc)
     replies = reply_to or ([config.reply_to] if config.reply_to else [])
     if replies:
         message["Reply-To"] = ", ".join(replies)
-    message["Subject"] = subject
+    _header(message, "Subject", subject)
     message["Date"] = email.utils.formatdate(localtime=True)
     if in_reply_to:
         message["In-Reply-To"], message["References"] = _thread(in_reply_to, sent, store)
     message.set_content(text)
     for path in attach:
         data = _read_file(path, "--attach")
-        kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        name = "".join(path.name.splitlines())  # a line break cannot go in a header parameter
+        kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
         maintype, subtype = kind.split("/", 1)
-        message.add_attachment(data, maintype=maintype, subtype=subtype, filename=path.name)
+        message.add_attachment(data, maintype=maintype, subtype=subtype, filename=name)
 
-    to_addrs, cc_addrs = _addresses(to), _addresses(cc)
-    if not to_addrs:
-        raise Refusal(f"--to {to!r} holds no address")
     seen = {a.lower() for a in to_addrs + cc_addrs}
     bcc_addrs = []
-    for addr in ([config.bcc] if config.bcc else []) + _addresses(bcc):
+    for addr in _addresses([config.bcc] if config.bcc else []) + bcc_given:
         if addr.lower() not in seen:
             bcc_addrs.append(addr)
             seen.add(addr.lower())
@@ -323,6 +398,8 @@ def apply(drafts, number, sent):
                       f"Bcc copy before setting its state to 'draft' in {_meta_path(drafts, number)}")
     raw = _eml_path(drafts, number).read_bytes()
     shown = draft(drafts, number)
+    if shown["problem"]:
+        raise Refusal(f"will not send draft {number}: {shown['problem']}")
     meta["state"] = "sending"
     _write_meta(drafts, number, meta)
     ses_id = _call_ses(drafts, number, meta, raw)

@@ -7,6 +7,7 @@ temp dir, and subprocess.run is replaced, so no test reads the operator's config
 
 import base64
 import json
+import re
 import stat
 import subprocess
 import unittest
@@ -127,6 +128,65 @@ class Build(SendCase):
         d = self.build(cc=["owner@example.org"], bcc=["dan@example.net"])
         self.assertEqual((d["bcc"], d["cc"]), (["dan@example.net"], ["owner@example.org"]))
 
+    def assertRefusedAlone(self, argv, starts):
+        """draft and send each refuse `argv` with exit 2, one line starting `starts`, no draft."""
+        for verb in ("draft", "send"):
+            code, out, err = self.run_cli(verb, *argv)
+            self.assertEqual((code, out), (2, ""), (verb, argv))
+            self.assertTrue(err.startswith(f"refused: {starts}"), (verb, argv, err))
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(err.count("\n"), 1, (verb, argv, err))
+        self.assertFalse(self.drafts.exists())
+
+    def with_flag(self, flag, value):
+        """The message args with `flag` set to `value`, replacing it when already there."""
+        argv = self.message_argv()
+        if flag in argv:
+            argv[argv.index(flag) + 1] = value
+        else:
+            argv += [flag, value]
+        return argv
+
+    def test_a_line_break_in_a_header_is_refused_with_exit_2_and_no_traceback(self):
+        self.assertRefusedAlone(self.with_flag("--subject", "S\r\nBcc: eve@example.net"), "Subject ")
+        for flag, value in (("--to", "bob@example.net\nBcc: eve@example.net"),
+                            ("--cc", "carol@example.net\rBcc: eve@example.net"),
+                            ("--reply-to", "carol@example.net\nBcc: eve@example.net")):
+            self.assertRefusedAlone(self.with_flag(flag, value), f"{flag} ")
+
+    def test_a_malformed_address_is_refused_never_dropped_or_kept(self):
+        """A line break of any kind, or a value that is not local@domain, in an address flag is
+        refused; before, --bcc 'dan@example.net\\r\\nX-Evil: 1' drafted with no Bcc at all."""
+        for brk in ("\r\n", "\n", "\r", "\u2028", "\u2029", "\x85"):
+            for flag in ("--from", "--to", "--cc", "--bcc"):
+                value = f"dan@example.net{brk}X-Evil: 1"
+                self.assertRefusedAlone(self.with_flag(flag, value), f"{flag} {value!r}: holds a line break")
+        for flag, value in (("--to", "not an address"), ("--cc", "carol"), ("--bcc", "dan"),
+                            ("--bcc", "@example.net"), ("--from", "desk@example.org, eve@example.org")):
+            argv = self.with_flag(flag, value)
+            if flag == "--to":
+                argv += ["--to", "bob@example.net"]
+            self.assertRefusedAlone(argv, f"{flag} {value!r}: ")
+        d = self.build(cc=["Carol <carol@example.net>, dan@example.net"], bcc=["Eve <eve@example.net>"])
+        self.assertEqual(d["cc"], ["carol@example.net", "dan@example.net"])
+        self.assertEqual(d["bcc"], ["owner@example.org", "eve@example.net"])
+
+    def test_a_line_break_in_in_reply_to_is_refused_not_folded_into_the_header(self):
+        self.root.mkdir()
+        self.assertRefusedAlone(self.with_flag("--in-reply-to", "a@b\r\nBcc: eve@example.net"),
+                                "--in-reply-to 'a@b\\r\\nBcc: eve@example.net': holds a line break")
+
+    def test_a_line_break_in_an_attachment_name_is_dropped(self):
+        for brk in ("\r\n", "\n", "\u2028", "\x85"):
+            path = self.tmp / f"report{brk}.pdf"
+            path.write_bytes(b"%PDF-1.4\n")
+            d = self.build(attach=[path])
+            self.assertEqual(d["attachments"], ["report.pdf"], repr(brk))
+            raw = (self.drafts / f"{d['number']}.eml").read_bytes()
+            self.assertIn(b'Content-Type: application/pdf', raw)
+            self.assertIn(b'filename="report.pdf"', raw)
+            path.unlink()
+
     def test_no_header_is_folded_or_encoded(self):
         self.store_eml(LONG_ID, "<a" + "y" * 80 + "@example.net>")
         subject = ("Re: " + "a long subject line that runs well past seventy-eight " * 2).strip()
@@ -134,6 +194,148 @@ class Build(SendCase):
         self.assertNotIn("=?", d["head"])
         self.assertFalse(any(line[:1].isspace() for line in d["head"].splitlines()))
         self.assertEqual(head_lines(d)["Subject"], subject)
+
+
+class AddressSources(SendCase):
+    """Every sender and recipient address that reaches a draft or a send is checked, whatever
+    its source, and a bad one is refused with exit 2 and one line naming where it came from."""
+
+    def refused(self, argv, starts):
+        code, out, err = self.run_cli(*argv)
+        self.assertEqual((code, out), (2, ""), argv)
+        self.assertTrue(err.startswith(f"refused: {starts}"), (argv, err))
+        self.assertEqual(err.count("\n"), 1, (argv, err))
+
+    def with_defaults(self, key, value):
+        """The sender config with its [defaults] `key` set to the TOML string `value`."""
+        text = re.sub(rf"^{key} *=.*$", lambda _: f'{key} = "{value}"', SENDERS, count=1, flags=re.M)
+        self.assertIn(f'{key} = "{value}"', text)
+        self.senders.write_text(text, encoding="utf-8")
+
+    def test_the_sender_config_bcc(self):
+        for value, why in (("owner@{domain}\\r\\nX-Evil: 1", "holds a line break"), ("owner", "not an address")):
+            self.with_defaults("bcc", value)
+            self.refused(["draft", *self.message_argv()], f"sender config {self.senders}: bcc ")
+            self.assertIn(why, self.run_cli("draft", *self.message_argv())[2])
+        self.assertFalse(self.drafts.exists())
+
+    def test_the_sender_config_reply_to(self):
+        for value, why in (("desk\\nBcc: eve@example.net", "holds a line break"), ("nobody", "not an address")):
+            self.with_defaults("reply_to", value)
+            self.refused(["draft", *self.message_argv()], f"sender config {self.senders}: reply_to ")
+            self.assertIn(why, self.run_cli("draft", *self.message_argv())[2])
+        self.assertFalse(self.drafts.exists())
+
+    def test_the_sender_config_name(self):
+        self.with_defaults("name", "Desk\\r\\nBcc: eve@example.net")
+        self.refused(["draft", *self.message_argv()],
+                     f"sender config {self.senders}: name 'Desk\\r\\nBcc: eve@example.net': holds a line break")
+        self.assertFalse(self.drafts.exists())
+
+    def assertWillNotSend(self, starts, why):
+        """Draft 1 holds a bad address: shown with the problem (exit 1), not sent (exit 2)."""
+        code, out, _ = self.run_cli("draft", "1")
+        self.assertEqual(code, 1)
+        self.assertIn("draft 1 (draft)", out)
+        self.assertIn(f"Will not send draft 1: {starts}", out)
+        self.assertIn(why, out)
+        self.assertEqual(self.run_cli("send", "1")[0], 2)
+        self.refused(("send", "1", "--apply"), f"will not send draft 1: {starts}")
+        self.assertEqual(json.loads((self.drafts / "1.json").read_text(encoding="utf-8"))["state"], "draft")
+        self.assertEqual(self.calls, [])
+
+    def test_a_saved_drafts_sidecar(self):
+        meta_path = self.drafts / "1.json"
+        for field, value, why in (("bcc", ["eve@example.net\r\nX: 1"], "holds a line break"),
+                                  ("to", ["bob"], "not an address"), ("cc", None, "not an address"),
+                                  ("from", "desk@example.org, eve@example.org", "more than one address")):
+            self.build()
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta[field] = value
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+            self.assertWillNotSend(f"draft 1 {meta_path}: {field} ", why)
+            for path in (meta_path, self.drafts / "1.eml"):
+                path.unlink()
+
+    def test_a_saved_drafts_headers(self):
+        eml_path = self.drafts / "1.eml"
+        for old, new, header in ((b"To: Bob Baker <bob@example.net>", b"To: bob", "To"),
+                                 (b"From: Mail Desk <desk@example.org>", b"From: desk", "From"),
+                                 (b"Reply-To: owner@example.org", b"Reply-To: nobody", "Reply-To")):
+            self.build()
+            raw = eml_path.read_bytes()
+            self.assertIn(old, raw)
+            eml_path.write_bytes(raw.replace(old, new))
+            self.assertWillNotSend(f"draft 1 {eml_path}: {header} ", "not an address")
+            for path in (self.drafts / "1.json", eml_path):
+                path.unlink()
+
+
+    def test_good_addresses_from_every_source_still_send(self):
+        self.with_defaults("bcc", "Archive <archive@{domain}>")
+        d = self.build(to=['"Baker, Bob" <bob@example.net>'], cc=["Carol <carol@example.net>, dan@example.net"])
+        self.assertEqual(d["bcc"], ["archive@example.org"])
+        self.assertEqual(self.run_cli("send", "1")[0], 1)
+        self.assertEqual(self.run_cli("send", "1", "--apply")[0], 0)
+        self.assertEqual(self.calls[0]["request"]["Destination"]["BccAddresses"], ["archive@example.org"])
+
+
+class BadSavedDraft(SendCase):
+    """A saved draft with a bad address is listed, shown and fixable; only sending is refused."""
+
+    def setUp(self):
+        super().setUp()
+        self.build(subject="good")
+        self.build(subject="bad")
+        self.meta_path = self.drafts / "2.json"
+        meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+        meta["bcc"] = ["eve@example.net\r\nX: 1"]
+        self.meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        self.why = f"draft 2 {self.meta_path}: bcc 'eve@example.net\\r\\nX: 1': holds a line break"
+
+    def test_the_list_shows_every_draft_and_marks_the_bad_one(self):
+        code, out, err = self.run_cli("draft")
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith("draft 2") and "bad" in lines[0], out)
+        self.assertEqual(lines[1].strip(), f"will not send: {self.why}")
+        self.assertTrue(lines[2].startswith("draft 1") and "good" in lines[2], out)
+        result = json.loads(self.run_cli("draft", "--json")[1])
+        self.assertEqual([d["problem"] for d in result["drafts"]], [self.why, None])
+
+    def test_draft_n_shows_the_bad_draft_then_the_problem(self):
+        code, out, err = self.run_cli("draft", "2")
+        self.assertEqual((code, err), (1, ""))
+        self.assertTrue(out.startswith("draft 2 (draft)"), out)
+        self.assertIn("bcc:  eve@example.net\r\nX: 1", out)
+        self.assertTrue(out.rstrip("\n").endswith(f"Will not send draft 2: {self.why}"), out)
+        self.assertNotIn("send it with", out)
+        self.assertEqual(self.run_cli("draft", "1")[0], 0)
+
+    def test_send_n_shows_the_bad_draft_and_says_it_will_not_send(self):
+        code, out, err = self.run_cli("send", "2")
+        self.assertEqual((code, err), (2, ""))
+        self.assertTrue(out.startswith("draft 2 (draft)"), out)
+        self.assertTrue(out.rstrip("\n").endswith(f"Will not send draft 2: {self.why}"), out)
+        self.assertNotIn("Dry run", out)
+        self.assertEqual(self.run_cli("send", "1")[0], 1)
+
+    def test_send_n_apply_refuses_the_bad_draft_and_nothing_reaches_ses(self):
+        code, out, err = self.run_cli("send", "2", "--apply")
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err, f"refused: will not send draft 2: {self.why}\n")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(json.loads(self.meta_path.read_text(encoding="utf-8"))["state"], "draft")
+        self.assertFalse(self.sent.exists())
+
+    def test_a_bad_draft_is_fixed_by_editing_it_or_drafting_again(self):
+        self.assertEqual(self.build(subject="again")["number"], 3)
+        meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+        meta["bcc"] = ["eve@example.net"]
+        self.meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        self.assertEqual(self.run_cli("send", "2")[0], 1)
+        self.assertEqual(self.run_cli("send", "2", "--apply")[0], 0)
+        self.assertEqual(self.calls[0]["request"]["Destination"]["BccAddresses"], ["eve@example.net"])
 
 
 class Threading(SendCase):
@@ -152,9 +354,16 @@ class Threading(SendCase):
         self.assertEqual(head["References"], "<root@example.org> <abc@email.amazonses.com>")
 
     def test_threading_from_the_bare_id(self):
+        self.root.mkdir()
         head = head_lines(self.build(in_reply_to="nowhere@example.net"))
         self.assertEqual(head["In-Reply-To"], "<nowhere@example.net>")
         self.assertEqual(head["References"], "<nowhere@example.net>")
+
+    def test_a_reply_against_a_missing_store_is_refused(self):
+        code, out, err = self.run_cli("draft", *self.message_argv("--in-reply-to", "nowhere@example.net"))
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err, f"refused: no mail root at {self.root}\n")
+        self.assertFalse(self.drafts.exists())
 
 
 class Apply(SendCase):

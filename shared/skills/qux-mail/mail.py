@@ -81,8 +81,9 @@ Exit
      in the store, an unlocked or dangling pin, a file skipped, a recent delivered DMARC
      threat or a high-severity DMARC hole, DNS not as the service needs it, a change held
      for --force, or the service not verifying it
-  2  refused: a bad argument, a path not given, a missing sender config, a missing draft, an
-     SES refusal, a domain the DNS provider does not hold, a provider's or service's refusal
+  2  refused: a bad argument, a path not given, a missing mail store, a missing sender config,
+     a missing draft, an SES refusal, a domain the DNS provider does not hold, a provider's or
+     service's refusal
 
 Paths: none has a default. Each comes from its flag, else its environment variable; a verb
 that needs one that is not given refuses and names both.
@@ -330,7 +331,8 @@ def draft(args, paths):
     if _building(args):
         raise Refusal(f"draft {args.number} is already built; a number takes no message args")
     drafts = paths.need("draft", "drafts").drafts
-    return {"mode": "show", "drafts": [mail_send.draft(drafts, args.number)], "sent": []}, 0
+    shown = mail_send.draft(drafts, args.number)
+    return {"mode": "show", "drafts": [shown], "sent": []}, 1 if shown["problem"] else 0
 
 
 def send(args, paths):
@@ -347,7 +349,8 @@ def send(args, paths):
         paths.need("send --apply", "drafts", "sent")
         return {"mode": "apply", "drafts": [], "sent": [mail_send.apply(paths.drafts, args.number, paths.sent)]}, 0
     drafts = paths.need("send", "drafts").drafts
-    return {"mode": "dry-run", "drafts": [mail_send.draft(drafts, args.number)], "sent": []}, 1
+    shown = mail_send.draft(drafts, args.number)
+    return {"mode": "dry-run", "drafts": [shown], "sent": []}, 2 if shown["problem"] else 1
 
 
 def _print_draft(d):
@@ -370,13 +373,18 @@ def print_draft(result):
     if result["mode"] in ("build", "show"):
         for d in result["drafts"]:
             _print_draft(d)
-            print(f"\nsend it with: {COMMAND} send {d['number']} --apply")
+            if d["problem"]:
+                print(f"\nWill not send draft {d['number']}: {d['problem']}")
+            else:
+                print(f"\nsend it with: {COMMAND} send {d['number']} --apply")
         return
     if not result["drafts"] and not result["sent"]:
         print("no drafts and nothing sent")
         return
     for d in result["drafts"]:
         print(f"draft {d['number']:<3} {d['state']:7}  {d['subject']}  -> {', '.join(d['to'])}")
+        if d["problem"]:
+            print(f"          will not send: {d['problem']}")
     for line in result["sent"]:
         print(f"sent  {line['sent_at']}  {line['subject']}  -> {', '.join(line['to'])}  {line['message_id']}")
 
@@ -389,7 +397,10 @@ def print_send(result):
         return
     for d in result["drafts"]:
         _print_draft(d)
-        print(f"\nDry run: nothing sent. Send draft {d['number']} with: {COMMAND} send {d['number']} --apply")
+        if d["problem"]:
+            print(f"\nWill not send draft {d['number']}: {d['problem']}")
+        else:
+            print(f"\nDry run: nothing sent. Send draft {d['number']} with: {COMMAND} send {d['number']} --apply")
 
 
 # --- dmarc ------------------------------------------------------------------------------

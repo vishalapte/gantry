@@ -272,11 +272,13 @@ def resolve_many(message_ids, store):
     The stem cannot be computed from a Message-ID alone (it also hashes Date and From), so no
     pass looks a file up by name. One Message-ID can sit on several files (the same message
     under two accounts); each pass returns the first in sorted path order. Refuses a store
-    with an account wicket has not migrated.
+    that is not a directory, as search does, and a store with an account wicket has not migrated.
     """
     found = dict.fromkeys(message_ids)
-    if not found or not store.exists():
+    if not found:
         return found
+    if not store.is_dir():
+        raise Refusal(f"no mail root at {store}")
     for account_dir in store_dirs(store):
         _refuse_unmigrated(account_dir)
     normalized = {mid: normalize_message_id(mid) for mid in found}
