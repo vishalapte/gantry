@@ -297,6 +297,43 @@ class Aliases(Run):
         self.assertIn("Domain does not exist", out)
 
 
+class Paths(Run):
+    """A domain, a name or an id is one path segment, however it is spelled."""
+
+    def test_a_domain_holding_a_slash_does_not_reach_an_alias(self):
+        api = FakeForwardEmail(aliases=[("info@example.com", ["alice@example.net"], {})])
+        code, out = self.run_script(api, "update", "domain", "example.com/aliases/a0",
+                                    "--set", "ignore_mx_check=true", "--apply")
+        self.assertEqual(code, 1, out)
+        self.assertIn("not on the account; use create", out)
+        self.assertEqual(api.writes, [])
+
+    def test_every_path_keeps_a_domain_holding_a_slash_in_one_segment(self):
+        sent = []
+
+        def http(method, url, headers, body=None):
+            sent.append((method, url[len(fc.FE_API):].partition("?")[0]))
+            return 200, []
+
+        ac.http = http
+        client, bad = fc.ForwardEmail("t"), "example.com/aliases/a0"
+        client.domain(bad)
+        client.update_domain(bad, {})
+        client.delete_domain(bad)
+        client.verify(bad)
+        client.aliases(bad)
+        client.alias(bad, "x/y")
+        client.create_alias(bad, {})
+        client.update_alias(bad, "a/1", {})
+        client.delete_alias(bad, "a/1")
+        segments = [[urllib.parse.unquote(p) for p in path.strip("/").split("/")] for _, path in sent]
+        self.assertEqual(segments, [
+            ["domains", bad], ["domains", bad], ["domains", bad], ["domains", bad, "verify-records"],
+            ["domains", bad, "aliases"], ["domains", bad, "aliases", "x/y"], ["domains", bad, "aliases"],
+            ["domains", bad, "aliases", "a/1"], ["domains", bad, "aliases", "a/1"],
+        ])
+
+
 class Refusals(Run):
     def assert_refused_before_any_call(self, *argv, says):
         api = FakeForwardEmail()

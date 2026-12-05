@@ -49,6 +49,12 @@ def value_of(key, text):
     return text
 
 
+def path(*parts):
+    """An API path from its parts, each escaped whole: a `/` or `?` inside a domain, a name or an
+    id stays inside its own segment and cannot reach another resource."""
+    return "".join("/" + urllib.parse.quote(str(part), safe="") for part in parts)
+
+
 class ForwardEmail:
     def __init__(self, token):
         basic = base64.b64encode(f"{token}:".encode()).decode()
@@ -84,29 +90,30 @@ class ForwardEmail:
     # --- domains ----------------------------------------------------------------------
 
     def domains(self):
-        return self.pages("/domains")
+        return self.pages(path("domains"))
 
     def domain(self, name):
         """The domain object with its zone_file, or None when the account does not hold it."""
-        status, body = self.call("GET", f"/domains/{name}")
+        where = path("domains", name)
+        status, body = self.call("GET", where)
         if status == 404:
             return None
         if status != 200:
-            raise Refusal(f"Forward Email GET /domains/{name} -> {status}: {message_of(body)}")
+            raise Refusal(f"Forward Email GET {where} -> {status}: {message_of(body)}")
         return body
 
     def create_domain(self, name, settings):
-        return self.expect("POST", "/domains", {"domain": name, **settings})
+        return self.expect("POST", path("domains"), {"domain": name, **settings})
 
     def update_domain(self, name, settings):
-        return self.expect("PUT", f"/domains/{name}", settings)
+        return self.expect("PUT", path("domains", name), settings)
 
     def delete_domain(self, name):
-        return self.expect("DELETE", f"/domains/{name}")
+        return self.expect("DELETE", path("domains", name))
 
     def verify(self, name):
         """(verified, message) from Forward Email's own lookup of the published records."""
-        status, body = self.call("GET", f"/domains/{name}/verify-records")
+        status, body = self.call("GET", path("domains", name, "verify-records"))
         if 200 <= status < 300:
             return True, message_of(body)
         if status == 400:
@@ -116,11 +123,11 @@ class ForwardEmail:
     # --- aliases ----------------------------------------------------------------------
 
     def aliases(self, domain):
-        return self.pages(f"/domains/{domain}/aliases")
+        return self.pages(path("domains", domain, "aliases"))
 
     def alias(self, domain, name):
         """The alias called `name` (the part before the @), or None when the domain has none."""
-        status, body = self.call("GET", f"/domains/{domain}/aliases/{urllib.parse.quote(name, safe='')}")
+        status, body = self.call("GET", path("domains", domain, "aliases", name))
         if status == 404:
             return None
         if status != 200:
@@ -128,10 +135,10 @@ class ForwardEmail:
         return body
 
     def create_alias(self, domain, settings):
-        return self.expect("POST", f"/domains/{domain}/aliases", settings)
+        return self.expect("POST", path("domains", domain, "aliases"), settings)
 
     def update_alias(self, domain, alias_id, settings):
-        return self.expect("PUT", f"/domains/{domain}/aliases/{alias_id}", settings)
+        return self.expect("PUT", path("domains", domain, "aliases", alias_id), settings)
 
     def delete_alias(self, domain, alias_id):
-        return self.expect("DELETE", f"/domains/{domain}/aliases/{alias_id}")
+        return self.expect("DELETE", path("domains", domain, "aliases", alias_id))
