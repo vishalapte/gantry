@@ -4,12 +4,14 @@ description: >
   A mail store and outgoing mail: search stored mail by header or a Gmail-style query,
   resolve a message-id to its stored .eml, file a tracked .eml into the store, pin the .eml of
   given message-ids so nothing can delete them, draft a message, send a draft through AWS
-  SES, and read and rank every DMARC report in the store, from a prompt such as "/qux-mail search --from alice@example.com",
+  SES, read and rank every DMARC report in the store, and set a domain's DNS for a mail
+  service (fastmail, forwardemail) to send, receive or both, from a prompt such as "/qux-mail search --from alice@example.com",
   "/qux-mail draft" or "/qux-mail send 3". A bare /qux-mail shows the help and asks for
   the verb. Writes dry-run first, and nothing is sent until the owner approves the draft
   number that was shown. Every path comes from the consumer (a flag or an ENINE_MAIL_*
   variable); it refuses when one is unset. Use for "find the mail from <someone>", "where is
-  message <id>", "file this .eml", "pin these messages", "draft an email", or "send draft <N>".
+  message <id>", "file this .eml", "pin these messages", "draft an email", "send draft <N>",
+  or "set up <domain> for fastmail".
 ---
 
 # Mail
@@ -27,6 +29,7 @@ arguments it prints its help, with examples.
 | `draft` | with message args, builds draft N, the exact bytes SES will get, and shows it; with none, lists drafts and sent lines; with N, shows draft N | a draft, never a send |
 | `send N` | shows draft N as it will go; `send N --apply` sends it through SES | with `--apply` |
 | `dmarc` | reads every DMARC report in the store and ranks threats, then holes, then statistics; `--domain --after --before --days` | nothing |
+| `configure <domain> --service S` | sets the domain's DNS for a mail service: `--send` its sending records, `--receive` its MX; with neither, a report | DNS, with `--send`/`--receive` and `--apply` |
 
 ## Paths come from the consumer
 
@@ -53,11 +56,12 @@ them. A path guessed wrong reads or writes someone else's mail, so a missing one
 
 1. IF the prompt gives no arguments, THEN run `mail.py` and show its output as the help.
 2. IF the prompt names no verb, THEN ask with AskUserQuestion: `search`, `draft`, `send`, `resolve`.
-3. Say in that question that Other takes `ingest`, `pin` or `dmarc`.
+3. Say in that question that Other takes `ingest`, `pin`, `dmarc` or `configure`.
 4. Do not mark any option "(Recommended)".
 
 **Why:** AskUserQuestion holds four options, so the verbs the owner uses least go under Other.
-`/qux-mail-dmarc` names `dmarc` itself, and `/qux-mail-draft` names `draft`.
+`/qux-mail-dmarc` names `dmarc` itself, `/qux-mail-draft` names `draft`, and
+`/qux-mail-configure` names `configure`.
 
 ## Read: search, resolve
 
@@ -147,10 +151,86 @@ config; no flag overrides one.
 out is the draft the owner was shown. The draft is marked `sending` before SES is called, so
 a retry after a crash cannot send it twice; the owner checks for its Bcc copy first.
 
+## Configure
+
+`mail.py configure <domain> --service fastmail|forwardemail` sets the domain's
+DNS at `--dns-provider` (`porkbun`, the default) for that service. `--send` sets the records it
+sends with (SPF, DKIM, Forward Email's return path, and gantry's canon DMARC); `--receive` sets the ones mail
+arrives by (MX). Both may be given. With neither, the run only reports, even with `--apply`.
+
+Before the first run, check these with the owner. A run that lacks one refuses with exit 2, or
+writes records that change nothing that resolves.
+
+- The Porkbun key has the `read` and `dns` permissions.
+- The domain has API access turned on at Porkbun, per domain or for all domains.
+- The domain uses Porkbun's nameservers.
+- For `forwardemail`, the account is on a paid plan: Forward Email's API answers HTTP 402 on the free plan.
+- A Forward Email domain on the free plan only receives: `--send` is refused.
+
+1. Pass `--send`, `--receive` or both as the prompt asks; IF it asks neither, THEN run the report.
+2. Run the dry run first, without `--apply`, and read every row.
+3. IF every row is `ok`, THEN report that the domain conforms, and show the steps it prints last.
+4. IF a `CONFLICT` row ends "needs --force", THEN show the owner that record and what replacing it does.
+5. For an MX held that way, name the mail service that stops receiving for the domain.
+6. For a DMARC held that way, show the record the zone holds beside gantry's canon, which the run writes freely.
+7. IF any other row is `CONFLICT`, THEN report it; the run never removes a record of another type.
+8. IF a row is `HELD`, THEN show it: it is written only once the `CONFLICT` at its name is cleared.
+9. IF a row is `CREATE`, `EDIT` or `DELETE`, THEN show the owner every such row as a table.
+10. IF Forward Email says the domain is not on the account, THEN tell the owner `--apply` adds it, with `--plan` and `--catchall`.
+11. After you show the rows, ask the owner with AskUserQuestion, in the same turn: "Apply" or "Do not apply".
+12. IF step 4 showed a held record, THEN offer "Apply and replace (--force)", "Apply, keep them" and "Do not apply".
+13. IF the owner chooses "Apply" or "Apply, keep them", THEN run the same command with `--apply`.
+14. IF the owner chooses "Apply and replace (--force)", THEN run it with `--apply --force`.
+15. IF the owner chooses anything else, THEN stop and write nothing.
+16. After `--apply`, paste the final output and the exit code, and show the steps it prints last.
+17. IF the exit code is 2, THEN report the refusal message; do not work around it.
+18. IF Forward Email's verify-records says `NOT verified` after a clean apply, THEN wait a few minutes and run the dry run again.
+19. IF the owner asks to undo an apply, THEN run `python3.14 ~/.claude/skills/qux-porkbun/porkbun.py history <domain>`.
+20. Then dry-run `porkbun.py restore <domain> <point> --prune` with the point taken before the apply, and ask before `--apply`.
+
+**Why:** `--apply` changes public DNS and can add the domain to Forward Email, and invoking the
+skill does not approve rows the owner has not seen. Replacing another host's MX moves where the
+domain's mail arrives, so it is changed only with `--force`, after the owner has seen it. gantry
+has one canon DMARC record, `v=DMARC1; p=reject; pct=100; rua=mailto:dmarc@<domain>`, whose
+reports reach the dmarc@ mailbox `dmarc` reads: writing it over any DMARC needs no `--force`;
+writing any other DMARC, or deleting one, does. A record holding the canon's tags in another
+order or spacing is left as it is. Creating a record and adding an include to SPF need no `--force`. Porkbun's own forwarding MX and parking records
+are placeholders, not another host's: they are replaced freely at the names the run writes, and
+the MX only with `--receive`. Porkbun takes a restore point before the first write to a zone
+each hour, so an apply can be undone.
+
+What the run does with each record:
+
+- A record mail does not use is left alone, even a Porkbun placeholder at a name the run does not write.
+- A record that differs from what the service publishes, or from the canon DMARC, is fixed.
+- An MX whose host the service lists keeps its record, and only its priority is edited.
+- A record that is missing is created.
+
+| Service | `--send` | `--receive` | Printed to do by hand |
+|---|---|---|---|
+| `fastmail` | `fm1`-`fm3._domainkey` CNAMEs; `include:spf.messagingengine.com` in the SPF | MX `in1-smtp` (10), `in2-smtp.messagingengine.com` (20) | add the domain and its sending identities at Fastmail |
+| `forwardemail` | from Forward Email's zone file: SPF, DKIM, the return path (`fe-bounces`), the verification TXT, and gantry's canon in place of its DMARC. Its SRV and `autoconfig`/`autodiscover` CNAMEs are not written; ones already there stay | its MX, the verification TXT and any `forward-email=` TXT; then its verify-records | nothing |
+
+A domain not on Forward Email is added by `--apply`. With `--receive` and another host's MX at
+the apex, it is added and Porkbun is left untouched unless `--force` is given. An MX under
+`forwardemail.net` is Forward Email's, never another host's. An SPF record
+already there gets the service's include and keeps its own `all`. Porkbun's NS records are
+never touched. Credentials: Porkbun's file (`--dns-account NAME` picks
+`~/.config/porkbun/credentials.d/NAME`), and for Forward Email `~/.config/forwardemail/credentials`.
+`--plan` and `--catchall` are Forward Email's own flags, refused with another service.
+
+Rows: `ok` matches, `CREATE` adds, `EDIT` changes a record in place (the note shows the old
+value), `DELETE` removes, `CONFLICT` is not applied, `HELD` is a write at a name holding a
+`CONFLICT` and is not applied (its note says when `--force` clears it), `FAILED` was refused by
+Porkbun. Exit 0 conforms, or applied and verified; 1 a dry run with changes pending, a held
+change, a conflict, or not verified; 2 refused, such as `.`, `..` or a name that is not a
+domain, a domain the DNS provider does not hold, or `--send` on Forward Email's free plan.
+
 ## Exit and files
 
 Exit 0 done, nothing to do, or printed; 1 a dry run with changes pending, nothing matched, an
-id not in the store, an unlocked or dangling pin, or a recent delivered DMARC threat or high hole; 2 refused.
+id not in the store, an unlocked or dangling pin, a recent delivered DMARC threat or high hole, or DNS not
+as the service needs it; 2 refused.
 
 - Every path is the consumer's, as the table under "Paths come from the consumer" says.
 - The sender config holds the SES profiles. Never print, echo or paste it.

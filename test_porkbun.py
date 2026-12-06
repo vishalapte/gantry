@@ -1,7 +1,7 @@
 """Tests for shared/skills/qux-porkbun. Run: python3 -m unittest test_porkbun
 
 Lives at the repo root for the reason test_git_boundary.py gives: a top-level file is never
-installed. Uses the Porkbun fake from test_configure_domain_email, plus the account's
+installed. Uses the Porkbun fake from test_mail_configure, plus the account's
 domain list, and never touches the network or the real credentials files.
 """
 
@@ -10,7 +10,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
-from test_configure_domain_email import D, FakeApis, Run, load, pc, porkbun_new_domain
+from test_mail_configure import D, FakeApis, Run, ac, dr, load, md, pc, porkbun_new_domain
 
 pb = load("qux-porkbun", "porkbun.py")
 
@@ -240,7 +240,7 @@ class OnePerName(Porkbun):
         apis = Account([{"name": "", "type": "TXT", "content": "v=spf1 include:_spf.porkbun.com ~all"}])
         code, out = self.run_script(apis, "create", "TXT", D, "v=spf1 include:a.example.net -all", "--apply")
         self.assertEqual(code, 0, out)
-        self.assertIn("replaces Porkbun's forwarding SPF", out)
+        self.assertIn("replaces the Porkbun forwarding placeholder", out)
         self.assertEqual(apis.at("", "TXT"), ["v=spf1 include:a.example.net -all"])
 
     def test_another_txt_is_created_beside_and_the_row_says_so(self):
@@ -252,19 +252,19 @@ class OnePerName(Porkbun):
 
 class Parking(unittest.TestCase):
     def test_both_porkbun_parking_hosts_are_placeholders_and_ns_never_is(self):
-        zone = [pc.Record("", "ALIAS", "uixie.porkbun.com", id="1"), pc.Record("*", "CNAME", "pixie.porkbun.com", id="2"),
-                pc.Record("", "NS", "uixie.porkbun.com", id="3"), pc.Record("www", "CNAME", "example.net", id="4")]
-        self.assertEqual([r.old.id for r in pc.parking(zone)], ["1", "2"])
+        zone = [dr.Record("", "ALIAS", "uixie.porkbun.com", id="1"), dr.Record("*", "CNAME", "pixie.porkbun.com", id="2"),
+                dr.Record("", "NS", "uixie.porkbun.com", id="3"), dr.Record("www", "CNAME", "example.net", id="4")]
+        self.assertEqual([r.old.id for r in dr.parking(zone, pc.placeholder)], ["1", "2"])
 
     def test_porkbuns_forwarding_mx_and_its_own_spf_are_placeholders(self):
-        zone = [pc.Record("", "MX", "fwd1.porkbun.com", 10, id="1"), pc.Record("", "MX", "mx.example.net", 10, id="2"),
-                pc.Record("", "TXT", "v=spf1 include:_spf.porkbun.com ~all", id="3"),
-                pc.Record("", "TXT", "v=spf1 include:_spf.porkbun.com include:a.example.net -all", id="4")]
-        self.assertEqual([r.old.id for r in pc.parking(zone)], ["1", "3"])
-        self.assertEqual([r.old.id for r in pc.parking(zone, replacing={("", "MX")})], ["3"])
+        zone = [dr.Record("", "MX", "fwd1.porkbun.com", 10, id="1"), dr.Record("", "MX", "mx.example.net", 10, id="2"),
+                dr.Record("", "TXT", "v=spf1 include:_spf.porkbun.com ~all", id="3"),
+                dr.Record("", "TXT", "v=spf1 include:_spf.porkbun.com include:a.example.net -all", id="4")]
+        self.assertEqual([r.old.id for r in dr.parking(zone, pc.placeholder)], ["1", "3"])
+        self.assertEqual([r.old.id for r in dr.parking(zone, pc.placeholder, replacing={("", "MX")})], ["3"])
 
     def test_a_merge_takes_porkbuns_forwarders_out_of_an_spf_record(self):
-        self.assertEqual(pc.spf_merge("v=spf1 include:_spf.porkbun.com include:a -all", "v=spf1 include:b -all"),
+        self.assertEqual(dr.spf_merge("v=spf1 include:_spf.porkbun.com include:a -all", "v=spf1 include:b -all", pc.placeholder),
                          "v=spf1 include:b include:a -all")
 
 
@@ -276,29 +276,191 @@ class SpfMerge(unittest.TestCase):
             ("v=spf1 mx ?all", "v=spf1 include:b -all", "v=spf1 include:b mx ?all"),
             ("v=spf1 include:a all", "v=spf1 include:b -all", "v=spf1 include:b include:a all"),
         ]:
-            self.assertEqual(pc.spf_merge(old, new), merged)
+            self.assertEqual(dr.spf_merge(old, new), merged)
 
     def test_nothing_to_attach_changes_nothing(self):
         old = "v=spf1 include:spf.forwardemail.net include:spf.messagingengine.com -all"
-        self.assertEqual(pc.spf_merge(old, "v=spf1 include:spf.messagingengine.com ?all"), old)
+        self.assertEqual(dr.spf_merge(old, "v=spf1 include:spf.messagingengine.com ?all"), old)
 
     def test_a_record_without_all_gets_minus_all(self):
-        self.assertEqual(pc.spf_merge("v=spf1 include:a", "v=spf1 include:b ~all"), "v=spf1 include:b include:a -all")
-        self.assertEqual(pc.with_all("v=spf1 include:a"), "v=spf1 include:a -all")
+        self.assertEqual(dr.spf_merge("v=spf1 include:a", "v=spf1 include:b ~all"), "v=spf1 include:b include:a -all")
+        self.assertEqual(dr.with_all("v=spf1 include:a"), "v=spf1 include:a -all")
 
     def test_a_redirect_gets_no_all(self):
-        self.assertEqual(pc.spf_merge("v=spf1 redirect=_spf.example.net", "v=spf1 include:b -all"),
+        self.assertEqual(dr.spf_merge("v=spf1 redirect=_spf.example.net", "v=spf1 include:b -all"),
                          "v=spf1 include:b redirect=_spf.example.net")
 
     def test_every_missing_mechanism_is_added_once(self):
-        self.assertEqual(pc.spf_merge("v=spf1 include:a -all", "v=spf1 ip4:192.0.2.1 INCLUDE:a -all"),
+        self.assertEqual(dr.spf_merge("v=spf1 include:a -all", "v=spf1 ip4:192.0.2.1 INCLUDE:a -all"),
                          "v=spf1 ip4:192.0.2.1 include:a -all")
 
     def test_spf_and_dmarc_are_recognised_by_their_token(self):
-        self.assertTrue(pc.is_spf("V=SPF1 -all"))
-        self.assertFalse(pc.is_spf("v=spf10 -all"))
-        self.assertTrue(pc.is_dmarc("v=DMARC1; p=none"))
-        self.assertFalse(pc.is_dmarc("v=dmarc1; p=none"))
+        self.assertTrue(dr.is_spf("V=SPF1 -all"))
+        self.assertFalse(dr.is_spf("v=spf10 -all"))
+        self.assertTrue(dr.is_dmarc("v=DMARC1; p=none"))
+        self.assertFalse(dr.is_dmarc("v=dmarc1; p=none"))
+
+
+class DomainName(unittest.TestCase):
+    """dr.domain(): the one parser for a domain a run is given."""
+
+    def test_a_domain_is_trimmed_lowercased_and_loses_the_roots_dot(self):
+        self.assertEqual(dr.domain("  Example.COM. "), "example.com")
+        self.assertEqual(dr.domain("mail.example.co.uk"), "mail.example.co.uk")
+        self.assertEqual(dr.domain("xn--bcher-kva.example"), "xn--bcher-kva.example")
+
+    def test_what_is_not_a_domain_name_is_refused(self):
+        for text in ("", " ", ".", "..", "example", "example..com", "example.com..", ".example.com",
+                     "-a.example.com", "a-.example.com", "192.0.2.1", "example.com/aliases",
+                     "exa mple.com", "example.com:443", "a@example.com", None):
+            with self.subTest(text=text), self.assertRaises(ac.Refusal) as caught:
+                dr.domain(text)
+            self.assertIn("not a domain name", str(caught.exception))
+
+    def test_a_label_over_63_or_a_name_over_253_characters_is_refused(self):
+        with self.assertRaises(ac.Refusal):
+            dr.domain("a" * 64 + ".com")
+        stem = ".".join(["a" * 63] * 3)  # 191 characters
+        self.assertEqual(len(dr.domain(stem + "." + "a" * 61)), 253)
+        with self.assertRaises(ac.Refusal):
+            dr.domain(stem + "." + "a" * 62)  # 254 characters
+
+
+class ZoneOf(unittest.TestCase):
+    """pc.zone_of: the longest suffix of a name that the Porkbun account holds."""
+
+    class Lookups:
+        def __init__(self, held):
+            self.held, self.asked = held, []
+
+        def call(self, method, path, body):
+            self.asked.append(body["domain"])
+            return {"domains": [{"domain": body["domain"]}] if body["domain"] in self.held else []}
+
+    def test_the_longest_held_suffix_is_the_zone(self):
+        account = self.Lookups({"example.com"})
+        self.assertEqual(pc.zone_of(account, "mail.example.com"), "example.com")
+        self.assertEqual(account.asked, ["mail.example.com", "example.com"])
+
+    def test_a_name_no_domain_holds_is_refused(self):
+        with self.assertRaises(ac.Refusal) as caught:
+            pc.zone_of(self.Lookups(set()), "example.org")
+        self.assertIn("no domain in Porkbun account default holds example.org", str(caught.exception))
+
+
+def mx(host, prio=10, rid="1"):
+    return dr.Record("", "MX", host, prio, id=rid)
+
+
+def dmarc(content, rid="9"):
+    return dr.Record("_dmarc", "TXT", content, id=rid)
+
+
+CANON = "v=DMARC1; p=reject; pct=100; rua=mailto:dmarc@example.com"  # gantry's canon for example.com
+
+
+class ForceRule(unittest.TestCase):
+    """md.held: another mail host's MX, a DMARC other than gantry's canon, and a DMARC delete
+    are changed only with --force."""
+
+    def verdicts(self, requests, have=(), force=False):
+        return [(r.action, r.note) if isinstance(r, dr.Step) else r.verb
+                for r in md.held(requests, list(have), "example.com", force, pc.placeholder)]
+
+    def test_replacing_another_hosts_mx_is_held_and_names_the_record(self):
+        old = mx("mx.example.net")
+        out = md.held([dr.Request("update", mx("in1.example.org"), old=old)], [old], "example.com")
+        self.assertEqual(out, [dr.Step("CONFLICT", old, "1", "another mail host; needs --force")])
+
+    def test_with_force_nothing_is_held(self):
+        old = dmarc(CANON)
+        requests = [dr.Request("update", mx("in1.example.org"), old=mx("mx.example.net")),
+                    dr.Request("update", dmarc("v=DMARC1; p=none"), old=old),
+                    dr.Request("delete", old, old=old)]
+        self.assertEqual(md.held(requests, [old], "example.com", force=True), requests)
+
+    def test_deleting_another_hosts_mx_is_held(self):
+        self.assertEqual(self.verdicts([dr.Request("delete", mx("mx2.example.net"), old=mx("mx2.example.net"))]),
+                         [("CONFLICT", "another mail host; needs --force")])
+
+    def test_porkbuns_forwarding_mx_is_a_placeholder_and_is_not_held(self):
+        requests = [dr.Request("update", mx("in1.example.org"), old=mx("fwd1.porkbun.com")),
+                    dr.Request("delete", mx("fwd2.porkbun.com"), old=mx("fwd2.porkbun.com", 20, "2"))]
+        self.assertEqual(self.verdicts(requests), ["update", "delete"])
+
+    def test_a_wanted_host_at_another_priority_is_not_another_mail_host(self):
+        requests = [dr.Request("update", mx("in1.example.org", 0), old=mx("in1.example.org", 10))]
+        self.assertEqual(self.verdicts(requests), ["update"])
+
+    def test_an_mx_below_the_apex_is_not_held(self):
+        old = dr.Record("mail", "MX", "mx.example.net", 10, id="3")
+        self.assertEqual(self.verdicts([dr.Request("update", old._replace(content="in1.example.org"), old=old)]),
+                         ["update"])
+
+    def test_creates_and_an_spf_append_are_never_held(self):
+        spf = dr.Record("", "TXT", "v=spf1 mx -all", id="4")
+        requests = [dr.Request("create", mx("in1.example.org")),
+                    dr.Request("update", spf._replace(content="v=spf1 include:a.example.org mx -all"), old=spf)]
+        self.assertEqual(self.verdicts(requests), ["create", "update"])
+
+    def test_the_canon_is_the_one_in_porkbun_client(self):
+        self.assertEqual(md.dmarc_canon("example.com"), CANON)
+
+    def test_the_canon_over_any_dmarc_needs_no_force(self):
+        for old in ("v=DMARC1; p=none",
+                    "v=DMARC1; p=reject; pct=100; rua=mailto:dmarc-abc@forwardemail.net;",
+                    "v=DMARC1; p=quarantine; rua=mailto:dmarc@example.com"):
+            with self.subTest(old=old):
+                self.assertEqual(self.verdicts([dr.Request("update", dmarc(CANON), old=dmarc(old))], [dmarc(old)]),
+                                 ["update"])
+        self.assertEqual(self.verdicts([dr.Request("create", dmarc(CANON))]), ["create"])
+
+    def test_any_other_dmarc_written_needs_force(self):
+        note = f"not the DMARC canon, {CANON}; needs --force"
+        for new in ("v=DMARC1; p=none",
+                    "v=DMARC1; p=reject; pct=100; rua=mailto:dmarc-abc@forwardemail.net;",
+                    CANON + "; sp=none",
+                    "v=DMARC1; p=quarantine; pct=100; rua=mailto:dmarc@example.com"):
+            with self.subTest(new=new):
+                old = dmarc(CANON)
+                self.assertEqual(self.verdicts([dr.Request("update", dmarc(new), old=old)], [old]),
+                                 [("CONFLICT", note)])
+                self.assertEqual(self.verdicts([dr.Request("create", dmarc(new))]), [("CONFLICT", note)])
+                self.assertEqual(self.verdicts([dr.Request("create", dmarc(new))], force=True), ["create"])
+
+    def test_a_create_of_a_dmarc_the_zone_holds_writes_nothing_and_is_not_held(self):
+        held = dmarc("v=DMARC1; p=none")
+        self.assertEqual(self.verdicts([dr.Request("create", held._replace(id=None))], [held]), ["create"])
+
+    def test_deleting_a_dmarc_record_needs_force(self):
+        for content in ("v=DMARC1; p=none", CANON):
+            with self.subTest(content=content):
+                old = dmarc(content)
+                self.assertEqual(self.verdicts([dr.Request("delete", old, old=old)], [old]),
+                                 [("CONFLICT", "deletes a DMARC record; needs --force")])
+                self.assertEqual(self.verdicts([dr.Request("delete", old, old=old)], [old], force=True), ["delete"])
+
+    def test_the_canon_is_compared_tag_by_tag(self):
+        for same in ("v=DMARC1;p=reject;pct=100;rua=mailto:dmarc@example.com",
+                     "v=DMARC1; rua=mailto:dmarc@example.com; pct=100; p=reject;",
+                     "v=DMARC1 ;  P = reject ; PCT=100;RUA=mailto:dmarc@example.com ; "):
+            with self.subTest(same=same):
+                self.assertTrue(md.is_dmarc_canon(same, "example.com"))
+        for other in ("v=DMARC1; p=reject; pct=100", "v=DMARC1; p=reject; pct=100; rua=mailto:dmarc@example.org",
+                      CANON + "; fo=1", "v=DMARC1; p=REJECT; pct=100; rua=mailto:dmarc@example.com",
+                      CANON + "; junk"):
+            with self.subTest(other=other):
+                self.assertFalse(md.is_dmarc_canon(other, "example.com"))
+
+    def test_a_held_mx_holds_every_write_at_the_apex_and_the_plan_lists_them(self):
+        zone = [mx("mx.example.net"), dr.Record("", "TXT", "v=spf1 mx -all", id="4"),
+                dr.Record("www", "A", "192.0.2.1", id="5")]
+        requests = md.held([dr.Request("update", mx("in1.example.org"), old=zone[0]),
+                            dr.Request("update", zone[1]._replace(content="v=spf1 include:a.example.org mx -all"), old=zone[1]),
+                            dr.Request("update", zone[2]._replace(content="192.0.2.2"), old=zone[2])], zone, "example.com")
+        steps = dr.plan(requests, zone)
+        self.assertEqual([(s.action, s.record.sub) for s in steps], [("CONFLICT", ""), ("HELD", ""), ("EDIT", "www")])
+        self.assertTrue(steps[1].note.endswith("EDIT, needs --force"), steps[1].note)
 
 
 class Update(Porkbun):
@@ -582,7 +744,7 @@ class Flaky(Account):
         if method == "GET" and queue:
             answer = queue.pop(0)
             if answer == LOST:
-                raise pc.Unreachable("timed out")
+                raise ac.Unreachable("timed out")
             return answer
         if method == "POST" and parts[0] == "dns" and parts[1] in ("create", "edit", "delete"):
             content = body["content"] if parts[1] != "delete" else self.records.get(parts[3], {}).get("content")
@@ -591,7 +753,7 @@ class Flaky(Account):
                 answer = queue.pop(0)
                 if answer == LOST:
                     self.replies[key] = super().http(method, url, headers, body)
-                    raise pc.Unreachable("timed out")
+                    raise ac.Unreachable("timed out")
                 return answer
         reply = super().http(method, url, headers, body)
         if key:
@@ -699,14 +861,14 @@ class RefusedWrites(Porkbun):
     def test_a_refused_delete_holds_its_name_and_the_other_names_are_written(self):
         old = {"name": "", "type": "MX", "content": "mx.old.example.net", "prio": 10}
         apis = Flaky([old], answers={("delete", "mx.old.example.net"): [error(400, "RECORD_LOCKED")]})
-        pc.http = apis.http
+        ac.http = apis.http
         porkbun = pc.Porkbun("pk1_x", "sk1_x", D)
-        new_mx = pc.Record("", "MX", "mx.new.example.net", 10, None)
-        www = pc.Record("www", "A", "192.0.2.5", 0, None)
-        requests = lambda zone: [*(pc.Request("delete", r, old=r) for r in zone if r.type == "MX"),
-                                 pc.Request("create", new_mx), pc.Request("create", www)]
+        new_mx = dr.Record("", "MX", "mx.new.example.net", 10, None)
+        www = dr.Record("www", "A", "192.0.2.5", 0, None)
+        requests = lambda zone: [*(dr.Request("delete", r, old=r) for r in zone if r.type == "MX"),
+                                 dr.Request("create", new_mx), dr.Request("create", www)]
         with redirect_stdout(io.StringIO()) as out:
-            drift = pc.converge(porkbun, "test", requests, True)
+            drift = dr.converge(porkbun, "test", requests, True)
         self.assertTrue(drift)
         self.assertEqual(apis.at("", "MX"), ["mx.old.example.net"])  # the new MX is not added beside it
         self.assertEqual(apis.at("www", "A"), ["192.0.2.5"])
@@ -740,11 +902,11 @@ class DryRun(Porkbun):
     def test_a_refusal_this_plans_delete_clears_says_so(self):
         apis = Flaky([{"name": "www", "type": "A", "content": "192.0.2.9"}],
                      answers={("create", "host.example.net"): [error(400, "RECORD_CONFLICT")]})
-        pc.http = apis.http
-        cname = pc.Record("www", "CNAME", "host.example.net", 0, None)
-        requests = lambda zone: [*(pc.Request("delete", r, old=r) for r in zone), pc.Request("create", cname)]
+        ac.http = apis.http
+        cname = dr.Record("www", "CNAME", "host.example.net", 0, None)
+        requests = lambda zone: [*(dr.Request("delete", r, old=r) for r in zone), dr.Request("create", cname)]
         with redirect_stdout(io.StringIO()) as out:
-            pc.converge(pc.Porkbun("pk1_x", "sk1_x", D), "test", requests, False)
+            dr.converge(pc.Porkbun("pk1_x", "sk1_x", D), "test", requests, False)
         self.assertIn("this plan's delete or edit at the name runs first", out.getvalue())
         self.assertEqual(apis.writes, [])
 
@@ -986,30 +1148,32 @@ class SharedPlan(unittest.TestCase):
     """porkbun_client.plan and apply, which every Porkbun skill writes through."""
 
     def record(self, sub, rtype, content, rid):
-        return pc.Record(sub, rtype, content, 0, 600, rid)
+        return dr.Record(sub, rtype, content, 0, 600, rid)
 
-    def test_a_name_with_a_conflict_gets_no_writes(self):
+    def test_a_name_with_a_conflict_gets_no_writes_and_lists_them_held(self):
         a, txt = self.record("www", "A", "192.0.2.1", "1"), self.record("www", "TXT", "keep", "2")
-        steps = pc.plan([pc.Request("delete", a, old=a),
-                         pc.Request("create", pc.Record("www", "CNAME", "host.example.net", 0, None))], [a, txt])
-        self.assertEqual([s.action for s in steps], ["CONFLICT"])  # the A is not deleted without its CNAME
+        steps = dr.plan([dr.Request("delete", a, old=a),
+                         dr.Request("create", dr.Record("www", "CNAME", "host.example.net", 0, None))], [a, txt])
+        # the A is not deleted without its CNAME; the delete is listed, and --force would not clear it
+        self.assertEqual([(s.action, s.note) for s in steps],
+                         [("HELD", "DELETE, a CONFLICT at this name holds it"),
+                          ("CONFLICT", "TXT already at this name (RFC 1034)")])
 
     def test_a_delete_given_the_record_removes_only_that_one(self):
         first, second = self.record("", "MX", "mx.example.net", "1"), self.record("", "MX", "mx.example.net", "2")
-        steps = pc.plan([pc.Request("delete", second, old=second)], [first, second])
+        steps = dr.plan([dr.Request("delete", second, old=second)], [first, second])
         self.assertEqual([(s.action, s.id) for s in steps], [("DELETE", "2")])
 
     def test_an_update_given_the_record_may_change_its_type(self):
         a = self.record("", "A", "192.0.2.1", "1")
-        steps = pc.plan([pc.Request("update", pc.Record("", "ALIAS", "sites.example.net", 0, None), old=a)], [a])
+        steps = dr.plan([dr.Request("update", dr.Record("", "ALIAS", "sites.example.net", 0, None), old=a)], [a])
         self.assertEqual([(s.action, s.record.type, s.id, s.note) for s in steps],
                          [("EDIT", "ALIAS", "1", "was A 192.0.2.1")])
 
     def test_apply_deletes_first_then_edits_then_creates(self):
         done = []
-        porkbun = mock.Mock(delete=lambda i: done.append("delete"), edit=lambda i, r: done.append("edit"),
-                            create=lambda r: done.append("create"))
+        porkbun = mock.Mock(write=lambda s: done.append(s.action.lower()), domain=D)
         new = self.record("a", "A", "192.0.2.9", None)
-        pc.apply(porkbun, [pc.Step("CREATE", new), pc.Step("EDIT", new, "1"), pc.Step("DELETE", new, "2")])
+        dr.apply(porkbun, [dr.Step("CREATE", new), dr.Step("EDIT", new, "1"), dr.Step("DELETE", new, "2")])
         self.assertEqual(done, ["delete", "edit", "create"])
 

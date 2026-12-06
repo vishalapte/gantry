@@ -13,7 +13,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from test_configure_domain_email import pc
+from test_mail_configure import pc
 
 SCRIPT = Path(__file__).resolve().parent / "shared" / "skills" / "qux-porkbun" / "porkbun.py"
 ACCOUNT = "sandbox"

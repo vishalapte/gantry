@@ -12,9 +12,9 @@ What every harness reads lives under `shared/`; what one harness reads lives und
 | [Settings and guardrails](#settings-and-guardrails) | Permissions, git hooks that refuse unsafe pushes and commits, auto-approval of safe compound commands | `shared/permissions.json`, `shared/git-hooks/`, `shared/hooks/`, `claude/settings.json` |
 | [Porkbun](#porkbun) | Create, update, delete and read DNS records; capture, undo and preflight a zone | `shared/skills/qux-porkbun*/` |
 | [Forward Email](#forward-email) | Create, update, delete and read Forward Email domains and aliases | `shared/skills/qux-forwardemail/` |
-| [Domain setups](#domain-setups) | One run sets a domain's DNS for Forward Email, Fastmail or a website host | `qux-porkbun-forwardemail/`, `-fastmail/`, `-eninesites/` |
+| [Domain setups](#domain-setups) | One run sets a domain's DNS for a mail service (Fastmail, Forward Email) or a website host | `qux-mail-configure/`, `qux-porkbun-eninesites/` |
 | [AWS SES](#aws-ses) | Configure an SES identity and print the records it needs | `shared/skills/qux-aws-ses/` |
-| [Mail](#mail) | Search, resolve, file and pin stored mail; draft and send through SES; rank DMARC reports | `shared/skills/qux-mail/`, `shared/skills/qux-mail-dmarc/`, `shared/skills/qux-mail-draft/` |
+| [Mail](#mail) | Search, resolve, file and pin stored mail; draft and send through SES; rank DMARC reports; set a domain's mail DNS | `shared/skills/qux-mail/`, `shared/skills/qux-mail-dmarc/`, `shared/skills/qux-mail-draft/`, `shared/skills/qux-mail-configure/` |
 | [Hosts and desktops](#hosts-and-desktops) | Create Linux accounts over SSH; size an Omarchy desktop's display | `linux-create-user/`, `omarchy-display-sizing/` |
 | [Commands](#commands) | `/lint` and `/review` | `claude/commands/` |
 
@@ -234,7 +234,7 @@ change a real zone.
 ## Forward Email
 
 `/qux-forwardemail` (`forwardemail.py`) changes a domain's settings and its aliases at
-[Forward Email](https://forwardemail.net). It sets no DNS; `/qux-porkbun-forwardemail`
+[Forward Email](https://forwardemail.net). It sets no DNS; `/qux-mail-configure`
 (below) does that.
 
 ### Verbs
@@ -256,31 +256,53 @@ does not return, such as an alias's description, is sent and named in the row as
 
 `~/.config/forwardemail/credentials`, mode 600, holding `FORWARDEMAIL_API_KEY=...`, the API
 token from your Forward Email account. The client, `forwardemail_client.py`, is the one the
-domain setup below uses too, so installing `qux-porkbun-forwardemail` needs this folder and
-`qux-porkbun` beside it.
+mail setup below uses too, so installing `qux-mail` needs this folder and `qux-porkbun`
+beside it.
 
 ## Domain setups
 
 Each of these works out a domain's records from the service that uses them and writes them
-through the same Porkbun client, with the same dry run and guarantees. All three read the
-[Porkbun credentials](#credentials) and take `--account NAME`.
+through the same plan (`shared/skills/qux-dns/dns_records.py`) and the same Porkbun client, with
+the same dry run and guarantees. `qux-dns` is a library, not a command: the DNS record logic and
+the HTTP and credentials every API client shares, naming no provider. Both read the
+[Porkbun credentials](#credentials); the mail setup picks an account with `--dns-account NAME`,
+the eninesites one with `--account NAME`.
 
-### Forward Email
+### Mail services
 
-`/qux-porkbun-forwardemail` (`fe_porkbun.py <domain>`) adds the domain to Forward Email and
-holds its DNS to the records in Forward Email's own zone file: MX, SPF (merged), DKIM, return
-path, DMARC, verification and autodiscovery. Another mail host's MX is kept and shown as a
-`CONFLICT`; `--force` replaces it. It ends with Forward Email's own verification.
+`/qux-mail-configure` (`mail.py configure <domain> --service S`) sets the domain's DNS for
+`fastmail` or `forwardemail`. `--send`
+sets the records the service sends with, `--receive` its MX; both may be given, and with
+neither the run only reports. Before any service's code it checks, in order: the domain is a
+domain name (`.` and `..` are refused), the service and `--dns-provider` (`porkbun`, the
+default) are known, every credential is readable, the provider holds the domain as a zone, and
+the zone reads. Another mail host's MX, a DMARC record other than gantry's canon
+(`v=DMARC1; p=reject; pct=100; rua=mailto:dmarc@<domain>`, compared tag by tag) and a DMARC
+delete change only with `--force`; the canon over any DMARC, an SPF include and Porkbun's own
+placeholders need none. Forward Email's zone file gets the canon in place of its own DMARC,
+whose reports would go to Forward Email instead of dmarc@.
 
-**Credentials:** the [Forward Email credentials](#credentials-1) and Porkbun's.
+A record mail does not use is left alone, a Porkbun placeholder included when the run writes
+nothing at its name. A record that differs from what the service publishes is fixed: an MX host
+already there keeps its record and only its priority is edited. A missing record is created.
+The dry run lists every row, and a write held behind a `CONFLICT` at its name shows as `HELD`.
+`--apply` prints each write as it lands.
 
-### Fastmail
+| Service | `--send` writes | `--receive` writes | Source |
+|---|---|---|---|
+| `fastmail` | three DKIM CNAMEs, the SPF include | its two MX | Fastmail's "Manual DNS configuration" |
+| `forwardemail` | from Forward Email's zone file, what mail needs: SPF, DKIM, return path, verification TXT, the canon DMARC; not its SRV or autoconfig/autodiscover CNAMEs. Refused on the free plan, which does not send | the MX and verification TXT, then Forward Email's verify-records | the zone file; `--apply` adds the domain there |
 
-`/qux-porkbun-fastmail` (`fm_porkbun.py <domain>`) sets Fastmail's three DKIM CNAMEs and its
-include in the SPF record, so Fastmail can send as the domain; `--mx` also moves the apex MX
-to Fastmail. It prints the steps left at Fastmail.
+A Fastmail run ends with the steps its API cannot do, such as adding the domain at Fastmail.
 
-**Credentials:** none for Fastmail. Its API cannot add a domain, so the script never calls it.
+`--service` and `--dns-provider` pick apart, so every pair runs: a service module
+(`mail_fastmail.py`, `mail_forwardemail.py`) says which records it wants and names no provider;
+a provider module (`porkbun_client.py`) reads and writes a zone and knows no mail; gantry's mail
+policy, the canon DMARC and the `--force` rule, is `qux-mail/mail_dns.py`. A new service or
+provider is one module and one row.
+
+**Credentials:** Porkbun's, and for `forwardemail` the
+[Forward Email credentials](#credentials-1).
 
 ### eninesites
 
@@ -348,6 +370,7 @@ through SES. It is standard-library Python only.
 | `draft` | builds draft N, the exact bytes SES will send, and shows it; with no arguments, lists drafts and sent mail; `/qux-mail-draft` writes one, subject and body included | a draft only |
 | `send N` | shows draft N as it will go; `send N --apply` sends it through `aws sesv2 send-email` | with `--apply` |
 | `dmarc` | reads every DMARC report in the store and ranks threats, holes and statistics; `/qux-mail-dmarc` runs it | nothing |
+| `configure <domain> --service S` | sets the domain's DNS for a mail service, as [Domain setups](#mail-services) says; `/qux-mail-configure` runs it | DNS, with `--apply` |
 
 ### Search
 
@@ -501,7 +524,8 @@ user:
 |---|---|
 | `test_git_boundary`, `test_compound_allow`, `test_guard` | the push and commit hooks; the compound-command hook and the Codex/Pi guard against every rule in `shared/permissions.json` |
 | `test_install` | `./install` into a scratch home: Claude Code, Codex and Pi |
-| `test_porkbun`, `test_configure_domain_email`, `test_configure_domain_fastmail`, `test_configure_domain_eninesites` | the Porkbun scripts, against a Porkbun fake |
+| `test_porkbun`, `test_configure_domain_eninesites` | the Porkbun scripts, against a Porkbun fake |
+| `test_mail_configure`, `test_mail_configure_fastmail` | `mail.py configure`, against Porkbun and Forward Email fakes |
 | `test_porkbun_sandbox` | `porkbun.py` itself on Porkbun's sandbox, when `~/.config/porkbun/credentials.d/sandbox` holds a `pk1_sb_` key; skipped otherwise |
 | `test_forwardemail` | `forwardemail.py`, against a fake Forward Email |
 | `test_aws_ses` | `ses_identity.py`, against a fake SES |

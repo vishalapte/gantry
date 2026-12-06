@@ -1,6 +1,6 @@
 #!/usr/bin/env python3.14
-"""Search, resolve, file and pin the mail in a mail store, and draft and send mail through
-AWS SES.
+"""Search, resolve, file and pin the mail in a mail store, draft and send mail through AWS SES,
+and set a domain's DNS for a mail service.
 
 Usage
   mail.py search [--from T] [--to T] [--cc T] [--bcc T] [--subject T] [--after D] [--before D]
@@ -14,6 +14,8 @@ Usage
   mail.py send N [--apply]
   mail.py send --from A --to A --subject S --body FILE [...]
   mail.py dmarc [--domain D] [--after D] [--before D] [--days N] [--account MAILBOX]
+  mail.py configure <domain> --service S [--dns-provider P] [--send] [--receive] [--apply]
+                    [--force] [--dns-account NAME] [--plan P] [--catchall C]
 Every verb takes --json, which prints the result as JSON instead of text, and the path flags
 below that it uses, before or after the verb.
 
@@ -36,6 +38,10 @@ Examples
   mail.py send 3 --apply                                         send draft 3 through SES
   mail.py dmarc                                                  every DMARC report: threats first
   mail.py dmarc --domain example.org --after 2026-01-01          one domain's reports since January
+  mail.py configure example.org --service fastmail               report: what sending and receiving need
+  mail.py configure example.org --service fastmail --send        what --apply would write to send
+  mail.py configure example.org --service forwardemail --receive --apply
+                                                                 add it to Forward Email, receive there
 
 Verbs
   search   find stored mail by header flags or a Gmail-style --query, newest first; read-only.
@@ -59,14 +65,22 @@ Verbs
            delivered, or a sender that also passes), holes (p=none, pct below 100, sp=none,
            senders passing on SPF alone, domains whose reports stopped), then statistics, which
            count the blocked attempts; read-only
+  configure  set <domain>'s DNS at --dns-provider (porkbun, the default) for --service
+           (fastmail, forwardemail): --send its sending records (SPF, DKIM),
+           --receive its receiving ones (MX), or both. With neither it only reports. Writes only
+           with --apply, and prints each write as it lands. Records mail does not use are left
+           alone. Another mail host's MX, a DMARC other than gantry's canon
+           (v=DMARC1; p=reject; pct=100; rua=mailto:dmarc@<domain>) and a DMARC delete change
+           only with --force. Prints the steps at the service that only its console can do
 
 Exit
   0  done, nothing to do, or printed
   1  changes pending (a dry run), or something wrong found: nothing matched, a message-id not
      in the store, an unlocked or dangling pin, a file skipped, a recent delivered DMARC
-     threat or a high-severity DMARC hole
+     threat or a high-severity DMARC hole, DNS not as the service needs it, a change held
+     for --force, or the service not verifying it
   2  refused: a bad argument, a path not given, a missing sender config, a missing draft, an
-     SES refusal
+     SES refusal, a domain the DNS provider does not hold, a provider's or service's refusal
 
 Paths: none has a default. Each comes from its flag, else its environment variable; a verb
 that needs one that is not given refuses and names both.
@@ -87,6 +101,7 @@ Which verb needs which
   send N --apply                 --drafts --sent
   draft or send with message     --senders --drafts, and --sent --store with --in-reply-to
   args                           (a reply is threaded from the sent log, then the store)
+  configure                      none: the credentials of the DNS provider and the service
 """
 
 import argparse
@@ -97,6 +112,7 @@ from pathlib import Path
 
 # The store, search and send code have one home each, beside this script.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mail_configure  # noqa: E402
 import mail_dmarc  # noqa: E402
 import mail_paths  # noqa: E402
 import mail_search  # noqa: E402
@@ -544,6 +560,7 @@ VERB_PATHS = {
     "draft": ("senders", "drafts", "sent", "store"),
     "send": ("senders", "drafts", "sent", "store"),
     "dmarc": ("store",),
+    "configure": (),
 }
 
 VERBS = {
@@ -554,6 +571,7 @@ VERBS = {
     "draft": (draft, print_draft),
     "send": (send, print_send),
     "dmarc": (dmarc, print_dmarc),
+    "configure": (mail_configure.compute, mail_configure.render),
 }
 
 
@@ -584,6 +602,8 @@ def parser():
     _message_args(send_parser)
     send_parser.add_argument("--apply", action="store_true", help="send draft N through SES (without it, show it)")
     _dmarc_args(verbs.add_parser("dmarc", help="read and rank every DMARC report in the store; read-only"))
+    mail_configure.add_arguments(verbs.add_parser(
+        "configure", help="set a domain's DNS for a mail service (a report without --send or --receive)"))
     for verb, verb_parser in verbs.choices.items():
         verb_parser.add_argument("--json", action="store_true", help="print the result as JSON")
         mail_paths.add_flags(verb_parser, VERB_PATHS[verb], suppress=True)

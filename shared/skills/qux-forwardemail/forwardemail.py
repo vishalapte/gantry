@@ -59,8 +59,8 @@ Exit
   2  refused: a bad argument, the credentials, or Forward Email's API
 
 Credentials: ~/.config/forwardemail/credentials (FORWARDEMAIL_API_KEY), mode 600, read only
-after the arguments check out. A domain's DNS records are not set here: /qux-porkbun-forwardemail
-sets them at Porkbun.
+after the arguments check out. A domain's DNS records are not set here: /qux-mail-configure
+<domain> --service forwardemail sets them at Porkbun.
 """
 
 import argparse
@@ -71,7 +71,10 @@ from pathlib import Path
 # The Forward Email client and its credentials have one home: forwardemail_client.py.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import forwardemail_client as fc  # noqa: E402
-from forwardemail_client import Refusal  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "qux-dns"))
+import api_client  # noqa: E402
+from api_client import Refusal  # noqa: E402
 
 VERBS = ("create", "update", "delete")
 KINDS = ("domain", "alias")
@@ -245,7 +248,7 @@ def change(fe, args, body):
             show(after)
         row = after
     if args.verb == "create" and args.kind == "domain" and row.action == "ok":
-        print(f"\nDNS: /qux-porkbun-forwardemail {row.target} sets its records at Porkbun.")
+        print(f"\nDNS: /qux-mail-configure {row.target} --service forwardemail sets its records at Porkbun.")
     return 0 if row.action == "ok" else 1
 
 
@@ -303,7 +306,7 @@ def body_of(args):
 
 
 def connect():
-    return fc.ForwardEmail(fc.load_credentials(fc.CREDENTIALS)["FORWARDEMAIL_API_KEY"])
+    return fc.ForwardEmail(api_client.load_credentials(fc.CREDENTIALS)["FORWARDEMAIL_API_KEY"])
 
 
 def run(args):

@@ -74,13 +74,15 @@ Rows printed
   DELETE    removes it
   CONFLICT  cannot be applied (a CNAME sharing a name, an update with none or several, a
             second DMARC record, two SPF records already at the name)
-  FAILED    refused by Porkbun (the note names its code, hint and request id), or skipped
+  HELD      a write at a name holding a CONFLICT: listed, never written
+  FAILED   refused by Porkbun (the note names its code, hint and request id), or skipped
             because an earlier write at its name was refused; other names are still written
 
 Exit
   0  done, already as asked, or printed
   1  changes pending (dry run), a conflict, a refused write, the check after --apply failed,
-     a record a restore could not put back, or a preflight blocker
+     a record a restore could not put back, a preflight blocker when there are changes to
+     make (one already as asked exits 0, the blocker still printed), or any blocker from check
   2  refused: a bad argument, the credentials, Porkbun's API, or a scan that found nothing
 
 Credentials: ~/.config/porkbun/credentials (PORKBUN_API_KEY, PORKBUN_SECRET_API_KEY), mode 600,
@@ -95,9 +97,13 @@ import ipaddress
 import sys
 from pathlib import Path
 
-# The Porkbun client, credentials, plan rows and normal form have one home: porkbun_client.py.
+# The Porkbun client and credentials have one home, porkbun_client.py; records and plan rows, qux-dns.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import porkbun_client as pc  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "qux-dns"))
+import api_client  # noqa: E402
+import dns_records as dr  # noqa: E402
 
 VERBS = ("create", "update", "delete")
 # The types /dns/create accepts (Porkbun's OpenAPI spec, CreateDnsRequest.type).
@@ -108,23 +114,10 @@ LIST_PAGE = 1000  # /domain/listAll returns up to this many domains per call
 INTENTS = ("general", "move-nameservers", "transfer-out", "enable-dnssec")
 
 
-def zone_of(account, name, label=None):
-    """The longest suffix of `name` that the account holds, by /domain/listAll's exact match.
-    The refusal names the other accounts in credentials.d/, which --account can pick."""
-    labels = name.split(".")
-    for i in range(len(labels) - 1):
-        candidate = ".".join(labels[i:])
-        if account.call("POST", "/domain/listAll", {"domain": candidate}).get("domains"):
-            return candidate
-    others = [a for a in pc.porkbun_accounts() if a != label]
-    hint = f"; other accounts: {', '.join(others)} (pass --account NAME)" if others else ""
-    raise pc.Refusal(f"no domain in Porkbun account {label or 'default'} holds {name}{hint}")
-
-
 def connect(name, account=None):
     """(client, zone) for `name`. The first point a run reads the credentials or calls Porkbun."""
     key, secret = pc.porkbun_credentials(account)
-    domain = zone_of(pc.Porkbun(key, secret, name), name, account)
+    domain = pc.zone_of(pc.Porkbun(key, secret, name), name, account)
     return pc.Porkbun(key, secret, domain), domain
 
 
@@ -135,8 +128,8 @@ def under(record, sub):
 
 def list_records(name, rtype, account=None):
     porkbun, domain = connect(name, account)
-    sub = pc.to_sub(name, domain)
-    pc.banner(porkbun)
+    sub = dr.to_sub(name, domain)
+    porkbun.banner()
     rows = sorted((r for r in porkbun.records() if under(r, sub) and rtype in (None, r.type)),
                   key=lambda r: (r.sub, r.type, r.content))
     kind = f"{rtype} records" if rtype else "records"
@@ -151,7 +144,7 @@ def list_records(name, rtype, account=None):
 def list_domains(label=None):
     """Every domain in the account, one row per name with its TLDs, from /domain/listAll."""
     account = pc.Porkbun(*pc.porkbun_credentials(label), "")
-    pc.banner(account)
+    account.banner()
     domains, start = [], 0
     while True:
         page = account.call("POST", "/domain/listAll", {"start": start}).get("domains") or []
@@ -178,16 +171,16 @@ def captured(found, zone):
     """Requests that copy `found` into `zone`: Porkbun's placeholders go, parking and forwarding
     alike, and each found record is created, by create's own rules (a found SPF attaches to the
     zone's, a found DMARC beside a different one is a CONFLICT). A found placeholder is not copied."""
-    return pc.parking(zone) + [pc.Request("create", record) for record in found if not pc.placeholder(record)]
+    return dr.parking(zone, pc.placeholder) + [dr.Request("create", record) for record in found if not pc.placeholder(record)]
 
 
 def capture(name, write, account=None):
     porkbun, domain = connect(name, account)
     found = porkbun.scan()
     if not found:
-        raise pc.Refusal(f"Porkbun's scan found no records at {domain}'s live nameservers; nothing to capture")
+        raise api_client.Refusal(f"Porkbun's scan found no records at {domain}'s live nameservers; nothing to capture")
     title = f"Porkbun capture {domain}: {len(found)} records found at its live nameservers"
-    return 1 if pc.converge(porkbun, title, lambda zone: captured(found, zone), write) else 0
+    return 1 if dr.converge(porkbun, title, lambda zone: captured(found, zone), write) else 0
 
 
 def history_row(record):
@@ -198,7 +191,7 @@ def history_row(record):
 
 def history(name, account=None):
     porkbun, domain = connect(name, account)
-    pc.banner(porkbun)
+    porkbun.banner()
     points = porkbun.call("GET", f"/dns/history/{domain}").get("restorePoints") or []
     print(f"Porkbun restore points for {domain}, newest first: {len(points)}")
     for point in points:
@@ -212,7 +205,7 @@ def restore(name, point, prune, write, account=None):
     """Show what restoring `point` adds and deletes, from /dns/diff and Porkbun's dry run; with
     `write`, restore it. Porkbun saves the zone first, and names that save to undo it."""
     porkbun, domain = connect(name, account)
-    pc.banner(porkbun)
+    porkbun.banner()
     diff = porkbun.call("GET", f"/dns/diff/{domain}/{point}")
     missing, extra = diff.get("missing") or [], diff.get("extra") or []
     taken = diff.get("snapshot") or {}
@@ -227,7 +220,7 @@ def restore(name, point, prune, write, account=None):
     if not write:
         verdict = porkbun.call("POST", f"/dns/restore/{domain}", {**request, "dryRun": True})
         if verdict.get("previousStateSavedAs") is not None:
-            raise pc.Refusal(f"Porkbun's dry-run restore saved the zone as point {verdict['previousStateSavedAs']}, "
+            raise api_client.Refusal(f"Porkbun's dry-run restore saved the zone as point {verdict['previousStateSavedAs']}, "
                              f"so it may have restored; check porkbun.py history {domain}")
         print(f"\nPorkbun dry run: adds {verdict.get('restored', 0)}, deletes {verdict.get('removed', 0)}")
         failed = report_failed(verdict)
@@ -254,7 +247,7 @@ def report_failed(body):
 
 def check(name, intent, account=None):
     porkbun, domain = connect(name, account)
-    pc.banner(porkbun)
+    porkbun.banner()
     body = porkbun.call("GET", f"/dns/preflight/{domain}?intent={intent}")
     blockers, warnings = body.get("blockers") or [], body.get("warnings") or []
     print(f"Porkbun preflight for {domain}, intent {intent}: "
@@ -285,17 +278,17 @@ def run(args):
         return check(name, args.intent, args.account)
     content = " ".join(args.content).strip()
     if args.verb != "delete" and not content:
-        raise pc.Refusal(f"{args.verb} needs the record's content")
+        raise api_client.Refusal(f"{args.verb} needs the record's content")
     if content and args.type in ADDRESS:
         try:
             ADDRESS[args.type](content)
         except ValueError as err:
-            raise pc.Refusal(f"{args.type} content must be an IPv{4 if args.type == 'A' else 6} address: {content}") from err
+            raise api_client.Refusal(f"{args.type} content must be an IPv{4 if args.type == 'A' else 6} address: {content}") from err
     porkbun, domain = connect(name, args.account)
-    want = pc.normalize(pc.Record(pc.to_sub(name, domain), args.type, content, args.prio, args.ttl))
-    request = pc.Request(args.verb, want, match=getattr(args, "match", None), every=getattr(args, "all", False))
+    want = dr.normalize(dr.Record(dr.to_sub(name, domain), args.type, content, args.prio, args.ttl))
+    request = dr.Request(args.verb, want, match=getattr(args, "match", None), every=getattr(args, "all", False))
     title = f"Porkbun {args.verb} {args.type} {name} (zone {domain})"
-    return 1 if pc.converge(porkbun, title, lambda current: [request], args.apply) else 0
+    return 1 if dr.converge(porkbun, title, lambda current: [request], args.apply) else 0
 
 
 def help_text():
@@ -351,7 +344,7 @@ def main():
     args = parser.parse_args()
     try:
         sys.exit(run(args))
-    except pc.Refusal as err:
+    except api_client.Refusal as err:
         print(f"refused: {err}", file=sys.stderr)
         sys.exit(2)
 

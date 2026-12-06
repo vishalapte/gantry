@@ -1,13 +1,13 @@
 """Tests for shared/skills/qux-porkbun-eninesites. Run: python3 -m unittest test_configure_domain_eninesites
 
 Lives at the repo root for the reason test_git_boundary.py gives: a top-level file is never
-installed. Uses the Porkbun fake from test_configure_domain_email and never touches
+installed. Uses the Porkbun fake from test_mail_configure and never touches
 the network or the real credentials files.
 """
 
 import unittest
 
-from test_configure_domain_email import D, FakeApis, Run, load, porkbun_new_domain
+from test_mail_configure import D, FakeApis, Run, load, porkbun_new_domain
 
 ce = load("qux-porkbun-eninesites", "configure_eninesites.py")
 

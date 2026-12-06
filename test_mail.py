@@ -22,7 +22,7 @@ from email.policy import default as default_policy
 from pathlib import Path
 from unittest import mock
 
-from test_configure_domain_email import load
+from test_mail_configure import load
 
 mail = load("qux-mail", "mail.py")
 store = sys.modules["mail_store"]
@@ -789,8 +789,9 @@ class CommandLine(MailCase):
             self.assertIn(f"mail.py {verb}", out)
 
     def test_every_verb_takes_json(self):
+        required = {"resolve": ["x"], "ingest": ["x"], "configure": ["example.com", "--service", "fastmail"]}
         for verb in mail.VERBS:
-            argv = [verb, "x"] if verb in ("resolve", "ingest") else [verb]
+            argv = [verb, *required.get(verb, [])]
             self.assertTrue(mail.parser().parse_args([*argv, "--json"]).json, verb)
 
 

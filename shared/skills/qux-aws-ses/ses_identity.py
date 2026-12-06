@@ -55,12 +55,16 @@ PORKBUN = Path(__file__).resolve().parent.parent / "qux-porkbun" / "porkbun.py"
 sys.path.insert(0, str(PORKBUN.parent))
 import porkbun as pb  # noqa: E402
 
-pc = pb.pc
+sys.path.insert(0, str(PORKBUN.parent.parent / "qux-dns"))
+import api_client  # noqa: E402
+import dns_records as dr  # noqa: E402
+
+sys.path.insert(0, str(PORKBUN.parent.parent / "qux-mail"))
+import mail_dns  # noqa: E402
 REGION = "us-east-1"
 MAIL_FROM = "hermes"
 KEY_LENGTH = "RSA_2048_BIT"
 SPF = "v=spf1 include:amazonses.com -all"
-DMARC = "v=DMARC1; p=reject; pct=100; rua=mailto:dmarc@{domain}"
 AWS_TOKEN = re.compile(r"[a-z0-9]{32}")
 
 
@@ -232,7 +236,7 @@ def given_tokens(ses_tokens, given):
 
 def zone_tokens(records, zone, domain):
     """The tokens of the zone's SES DKIM CNAMEs: `<t>._domainkey.<domain>` -> `<t>.dkim.amazonses.com`."""
-    under = pc.to_sub(f"_domainkey.{domain}", zone)
+    under = dr.to_sub(f"_domainkey.{domain}", zone)
     found = []
     for r in records:
         token = r.sub[: -len(under) - 1] if r.type == "CNAME" and r.sub.endswith("." + under) else ""
@@ -286,10 +290,10 @@ def rows(args, records, zone, tokens, error, ses_pending, region, mail_from):
     domain, account = args.domain, args.account
 
     def want(rtype, name, content, prio=0):
-        return pc.normalize(pc.Record(pc.to_sub(name, zone), rtype, content, prio))
+        return dr.normalize(dr.Record(dr.to_sub(name, zone), rtype, content, prio))
 
     def held(rtype, name, kind=lambda content: True):
-        sub = pc.to_sub(name, zone)
+        sub = dr.to_sub(name, zone)
         return [r for r in records if r.sub == sub and r.type == rtype and kind(r.content)]
 
     dmarc = f"_dmarc.{domain}"
@@ -298,9 +302,9 @@ def rows(args, records, zone, tokens, error, ses_pending, region, mail_from):
         dkim_row(domain, tokens, error, zone_tokens(records, zone, domain), ses_pending, account),
         record_row("MX", "MX", mail_from, want("MX", mail_from, mx, 10), held("MX", mail_from), account),
         record_row("SPF", "TXT", mail_from, want("TXT", mail_from, SPF),
-                   held("TXT", mail_from, pc.is_spf), account),
-        record_row("DMARC", "TXT", dmarc, want("TXT", dmarc, args.dmarc or DMARC.format(domain=domain)),
-                   held("TXT", dmarc, pc.is_dmarc), account),
+                   held("TXT", mail_from, dr.is_spf), account),
+        record_row("DMARC", "TXT", dmarc, want("TXT", dmarc, args.dmarc or mail_dns.dmarc_canon(domain)),
+                   held("TXT", dmarc, dr.is_dmarc), account),
     ]
 
 
@@ -380,7 +384,7 @@ def run(args):
     ses_tokens, pending, ses_read = ses_half(args, region, mail_from)
     tokens, error = given_tokens([t.lower() for t in ses_tokens or ()], [t.lower() for t in args.dkim or ()])
     porkbun, zone = pb.connect(args.domain, args.account)
-    pc.banner(porkbun)
+    porkbun.banner()
     found = rows(args, porkbun.records(), zone, tokens, error, pending, region, mail_from)
     show_rows(found, zone)
     pending = add_sender(args, known, region, mail_from, path) or pending
@@ -400,14 +404,14 @@ def main():
     parser.add_argument("--region", help=f"the SES region (default: the sender config, else {REGION})")
     parser.add_argument("--mail-from", help=f"the MAIL FROM subdomain or host (default: the sender config, else {MAIL_FROM})")
     parser.add_argument("--dkim", nargs="+", metavar="TOKEN", help="SES's three Easy DKIM tokens, when SES cannot be read; without them DKIM is confirmed from the zone")
-    parser.add_argument("--dmarc", metavar="TEXT", help="the _dmarc record (default p=reject, rua to dmarc@<domain>)")
+    parser.add_argument("--dmarc", metavar="TEXT", help="the _dmarc record (default gantry's canon: p=reject, pct=100, rua to dmarc@<domain>)")
     parser.add_argument("--account", metavar="NAME", help="the Porkbun account: the zone is read there, and each printed command passes it")
     parser.add_argument("--apply", action="store_true",
                         help="change SES and the sender config (without it, a dry run that changes nothing)")
     args = parser.parse_args()
     try:
         sys.exit(run(args))
-    except (Refusal, pc.Refusal) as err:
+    except (Refusal, api_client.Refusal) as err:
         print(f"refused: {err}", file=sys.stderr)
         sys.exit(2)
 

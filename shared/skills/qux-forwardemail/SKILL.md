@@ -7,7 +7,7 @@ description: >
   "/qux-forwardemail update domain example.com --set ignore_mx_check=true" or
   "/qux-forwardemail domain example.com". A bare /qux-forwardemail shows the help and asks
   for the verb. Writes always dry-run first and ask the owner before --apply. DNS records are
-  not set here; /qux-porkbun-forwardemail sets them at Porkbun. Use for "add an alias",
+  not set here; /qux-mail-configure sets them at Porkbun. Use for "add an alias",
   "forward <address> to <address>", "change a Forward Email setting", "remove an alias", or
   "which domains are on Forward Email".
 ---
@@ -53,7 +53,7 @@ set of options, so it is asked as free text.
 6. Then follow PROCEDURE.md "Write" steps 17, 18 and 19.
 7. IF a row is `FAILED`, THEN show the owner Forward Email's message and stop.
 8. IF a note says `not read back`, THEN tell the owner that field is sent but a read cannot confirm it.
-9. IF a `create domain` ran, THEN tell the owner `/qux-porkbun-forwardemail <domain>` sets its DNS records.
+9. IF a `create domain` ran, THEN tell the owner `/qux-mail-configure <domain> --service forwardemail` sets its DNS records.
 
 **Why:** a write changes where mail goes, and invoking the skill does not approve rows the owner
 has not seen. `create` creates, `update` edits and `delete` deletes, so changing one that
@@ -70,7 +70,7 @@ takes with it, so the row says what the domain or alias holds.
 
 The API key is in `~/.config/forwardemail/credentials` (`FORWARDEMAIL_API_KEY`), mode 600, read
 only after the arguments check out. Never print, echo or paste it. The client,
-`forwardemail_client.py`, is beside the script; `/qux-porkbun-forwardemail` imports it too.
+`forwardemail_client.py`, is beside the script; `/qux-mail-configure` imports it too.
 
 Exit 0 done, already as asked, or printed; 1 a change pending (dry run), a `CONFLICT`, a
 `FAILED` write, or a field not as asked after `--apply`; 2 refused.

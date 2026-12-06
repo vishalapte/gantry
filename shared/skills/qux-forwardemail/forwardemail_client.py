@@ -1,6 +1,6 @@
 """The Forward Email API (https://forwardemail.net/en/email-api): one client for every skill
-that calls it. HTTP, credentials and refusals come from the porkbun skill's client, so one
-`http` serves both APIs and the tests replace it in one place.
+that calls it. HTTP, credentials and refusals come from qux-dns's api_client, so one `http`
+serves every API and the tests replace it in one place.
 """
 
 import base64
@@ -8,9 +8,9 @@ import sys
 import urllib.parse
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "qux-porkbun"))
-import porkbun_client as pc  # noqa: E402
-from porkbun_client import Refusal, load_credentials, message_of  # noqa: E402,F401
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "qux-dns"))
+import api_client  # noqa: E402
+from api_client import Refusal, message_of  # noqa: E402
 
 FE_API = "https://api.forwardemail.net/v1"
 # Each service's keys live in that service's own file, as KEY=VALUE lines, mode 600.
@@ -55,7 +55,7 @@ class ForwardEmail:
         self.headers = {"Authorization": f"Basic {basic}", "Accept": "application/json"}
 
     def call(self, method, path, body=None):
-        status, parsed = pc.http(method, FE_API + path, self.headers, body)
+        status, parsed = api_client.http(method, FE_API + path, self.headers, body)
         if status == 401:
             raise Refusal("Forward Email rejected FORWARDEMAIL_API_KEY (401)")
         if status == 402:

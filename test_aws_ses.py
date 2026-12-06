@@ -16,7 +16,7 @@ from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from test_configure_domain_email import load
+from test_mail_configure import load
 from test_porkbun import Account, Porkbun
 
 ses = load("qux-aws-ses", "ses_identity.py")
@@ -158,6 +158,10 @@ class EmptyZone(Run):
             ("TXT", f"mail.{D}", SPF),
             ("TXT", f"_dmarc.{D}", "v=DMARC1; p=none"),
         ])
+
+    def test_the_default_dmarc_is_mail_dns_canon_with_no_copy_here(self):
+        self.assertFalse(hasattr(ses, "DMARC"))
+        self.assertEqual(ses.mail_dns.dmarc_canon(D), DMARC)
 
     def test_a_dmarc_override_that_is_not_dmarc_is_refused(self):
         code, out = self.run_ses(None, "--dmarc", "p=reject")

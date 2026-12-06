@@ -141,6 +141,7 @@ The script reads them only when it plans or prints, after it has checked the arg
 - A sandbox key pair (`pk1_sb_`, `sk1_sb_`) in an account file runs on Porkbun's test system:
   nothing changes real DNS, the run prints `SANDBOX:`, and an answer not marked sandbox is refused.
 - The key needs the `read` and `dns` permissions, and the domain needs API access turned on.
-- The Porkbun client is `porkbun_client.py`, beside the script. The email and eninesites
-  skills import it from here too, and write through its one plan: the same create, update
-  and delete, with deletes applied first and no write at a name that holds a `CONFLICT`.
+- The Porkbun client is `porkbun_client.py`, beside the script. The plan every DNS write
+  goes through is `../qux-dns/dns_records.py`: the same create, update and delete, with deletes
+  applied first and no write at a name that holds a `CONFLICT`. The mail and eninesites skills
+  write through it too.

@@ -15,11 +15,11 @@ import unittest
 import urllib.parse
 from pathlib import Path
 
-from test_configure_domain_email import load
+from test_mail_configure import load
 
 fe = load("qux-forwardemail", "forwardemail.py")
 fc = sys.modules["forwardemail_client"]
-pc = sys.modules["porkbun_client"]
+ac = sys.modules["api_client"]
 D = "example.com"
 
 
@@ -109,14 +109,14 @@ class Run(unittest.TestCase):
         self.credentials.parent.mkdir(parents=True)
         self.credentials.write_text("FORWARDEMAIL_API_KEY=fe\n")
         self.credentials.chmod(0o600)
-        self.saved = (pc.http, fc.CREDENTIALS)
+        self.saved = (ac.http, fc.CREDENTIALS)
         fc.CREDENTIALS = {self.credentials: ("FORWARDEMAIL_API_KEY",)}
 
     def tearDown(self):
-        pc.http, fc.CREDENTIALS = self.saved
+        ac.http, fc.CREDENTIALS = self.saved
 
     def run_script(self, api, *argv):
-        pc.http = api.http
+        ac.http = api.http
         out = io.StringIO()
         saved_argv, sys.argv = sys.argv, ["forwardemail.py", *argv]
         try:
@@ -166,7 +166,7 @@ class Domains(Run):
         code, out = self.run_script(api, "create", "domain", D, "--set", "catchall=false", "--apply")
         self.assertEqual(code, 0, out)
         self.assertEqual(api.writes, [("create-domain", {"domain": D, "catchall": False})])
-        self.assertIn("/qux-porkbun-forwardemail example.com", out)
+        self.assertIn("/qux-mail-configure example.com --service forwardemail", out)
         self.assertIn("not read back: catchall", out)
 
     def test_create_of_a_held_domain_with_the_same_values_is_ok(self):

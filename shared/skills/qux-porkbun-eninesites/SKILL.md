@@ -32,8 +32,8 @@ its target holds, so a target with MX or TXT records publishes them on the domai
 - IF the domain is in another Porkbun account, THEN pass `--account <name>`.
   That reads `~/.config/porkbun/credentials.d/<name>`, the same two lines.
 - The key needs the `read` and `dns` permissions, and the domain needs API access turned on.
-- The script imports its Porkbun client from `../qux-porkbun/porkbun_client.py`.
-  `./install` ships both directories, so they are installed together.
+- The script imports its Porkbun client from `../qux-porkbun/porkbun_client.py`, and its records
+  and plan from `../qux-dns/`. `./install` ships every directory, so they are installed together.
 
 ## How to run it
 
@@ -54,7 +54,7 @@ owner has not seen. Each name holds one web record, so "set" means replace. A se
 CNAME left beside the ALIAS splits visitors between two sites.
 
 Rows: `ok` matches, `CREATE` adds, `EDIT` changes a record in place (the note shows the old
-type and value), `DELETE` removes, `CONFLICT` cannot be applied, `FAILED` was refused by Porkbun or skipped after a refusal at its name. Exit 0 conforms or was
+type and value), `DELETE` removes, `CONFLICT` cannot be applied, `HELD` is a write at a name holding a `CONFLICT` and is not applied, `FAILED` was refused by Porkbun or skipped after a refusal at its name. Exit 0 conforms or was
 applied and verified, 1 something drifts, was refused or failed to verify (a dry run with changes pending
 exits 1), 2 could not decide.
 
