@@ -2,14 +2,18 @@
 
 Lives at the repo root for the reason test_git_boundary.py gives: a top-level file is never
 installed. Every test runs against FakeHost, which replaces the script's one ssh
-function: it answers the read-only probe from its own passwd, group and file tables and
-carries out the commands of the apply script. `bash -n` checks every script the run sends.
-Nothing touches the network or a real host.
+function. It runs the read-only probe under bash with FAKE_SHELL in front: getent and sudo
+answer from FakeHost's passwd and group tables, and every test, sed or grep of an absolute path
+goes to FAKE_FS, which answers from its file and symlink tables as the identity the command
+runs as, root or the account after `sudo -u`. It carries out the commands of the apply script
+itself. `bash -n` checks every script the run sends. Nothing touches the network or a real host.
 """
 
 import contextlib
 import importlib.util
 import io
+import json
+import os
 import re
 import shlex
 import subprocess
@@ -26,16 +30,110 @@ spec.loader.exec_module(cu)
 
 HOST = "host.example.com"
 KEYS = ["ssh-ed25519 AAAAC3NzaOne alice@laptop", "ssh-rsa AAAAB3NzaTwo alice@desk"]
+SHADOW = "root:$6$NOTAHASH:20000:0:99999:7:::\n"  # a root-only file's contents
+
+# Put in front of the probe. getent and sudo -l answer from FakeHost's tables; a test, sed or
+# grep of an absolute path goes to FAKE_FS as the identity it runs as, root or the account after
+# sudo -u. A command the fake does not model fails the probe rather than reaching this machine's
+# own files; `[[` and `<` cannot be overridden, so FakeHost.probe refuses a script that uses them.
+FAKE_SHELL = r"""
+fake() { "$FAKE_PY" -I -S -c "$FAKE_FS" "$FAKE_STATE" "${AS:-root}" "$@"; local s=$?; [ "$s" != 98 ] || exit 98; return "$s"; }
+getent() {
+  local table="$FAKE_PASSWD"; [ "$1" = passwd ] || table="$FAKE_GROUP"
+  if [ $# = 1 ]; then printf '%s\n' "$table"; else printf '%s\n' "$table" | command grep "^$2:" || return 2; fi
+}
+hostname() { echo host; }
+sudo() {
+  case "$1" in
+    -l) case " $FAKE_NOPASSWD " in *" $3 "*) echo "    (ALL) NOPASSWD: ALL" ;; esac ;;
+    -u) local AS="$2"; shift 2; "$@" ;;
+    *) echo "fake host: sudo $*" >&2; exit 98 ;;
+  esac
+}
+test() { case "$#:$1:$2" in 2:-[a-hkprsuwxGLNOS]:/*) fake test "$@" ;; *) builtin test "$@" ;; esac; }
+[() { local n=$#; [[ "${!n}" == "]" ]] || return 2; test "${@:1:$((n-1))}"; }
+sed() { case "${!#}" in /*) fake sed "$@" ;; *) command sed "$@" ;; esac; }
+grep() { case "${!#}" in /*) fake grep "$@" ;; *) command grep "$@" ;; esac; }
+for c in cat head tail stat ls find readlink cp mv awk dd od wc; do
+  eval "$c() { echo 'fake host does not model $c' >&2; exit 98; }"
+done
+"""
+
+# FakeHost's files, for one test, sed or grep the probe makes (FAKE_SHELL's fake). `links` maps a
+# path to the absolute path it points at, as a symlink does. Root may stat and read anything. An
+# account may stat a path in no home (/etc) or in its own home, and read only inside its own:
+# homes are closed to other accounts, and /etc/shadow is root's. Exit 98: the fake cannot model it.
+FAKE_FS = r"""
+import json, re, sys
+state, who, command, *args = sys.argv[1:]
+data = json.load(open(state))
+files, links, homes = data["files"], data["links"], data["homes"]
+
+
+def cannot(what):
+    print(f"fake host cannot model {what}", file=sys.stderr)
+    sys.exit(98)
+
+
+def resolve(path):
+    for _ in range(40):
+        link = next((l for l in links if path == l or path.startswith(l + "/")), None)
+        if link is None:
+            return path
+        path = links[link] + path[len(link):]
+    cannot(f"a symlink loop at {path}")
+
+
+def may(path, read):
+    if who == "root":
+        return True
+    owner = next((user for user, home in homes.items() if path == home or path.startswith(home + "/")), None)
+    return owner == who if read else owner in (None, who)
+
+
+path = args[-1]
+real = resolve(path)
+with open(data["log"], "a") as log:
+    log.write(f"{who} {command} {path}\n")
+if command == "test":
+    if args[0] not in ("-f", "-e", "-s"):
+        cannot(f"test {args[0]}")
+    found = may(real, read=False) and real in files
+    sys.exit(0 if found and (args[0] != "-s" or files[real]) else 1)
+if command == "sed" and not (len(args) == 2 and re.fullmatch(r"s/\^/.*/", args[0])):
+    cannot(f"sed {args}")
+if command == "grep" and not (len(args) == 3 and args[0] == "-qxF"):
+    cannot(f"grep {args}")
+if not may(real, read=False) or (real in files and not may(real, read=True)):
+    print(f"{command}: {path}: Permission denied", file=sys.stderr)
+    sys.exit(2)
+if real not in files:
+    print(f"{command}: {path}: No such file or directory", file=sys.stderr)
+    sys.exit(2)
+lines = files[real].splitlines()
+if command == "sed":
+    prefix = args[0][len("s/^/"):-1]
+    sys.stdout.write("".join(prefix + line + "\n" for line in lines))
+    sys.exit(0)
+sys.exit(0 if args[1] in lines else 1)
+"""
 
 
 class FakeHost:
-    """A host with root, ubuntu and the sudo group, enough for the probe and the apply script."""
+    """A host with root, ubuntu and the sudo group, enough for the probe and the apply script.
+
+    `links` maps a path to the absolute path it points at, as a symlink would. Root may stat and
+    read anything. An account may stat a path that lies in no home (/etc) or in its own home, and
+    read only inside its own home: homes are not open to other accounts, /etc/shadow is root's."""
 
     def __init__(self):
         self.passwd = {"root": [0, 0, "/root", "/bin/bash"], "ubuntu": [1000, 1000, "/home/ubuntu", "/bin/bash"]}
         self.groups = {"root": [0, []], "sudo": [27, ["ubuntu"]], "ubuntu": [1000, []]}
         self.files = {}
+        self.links = {}
         self.probes = 0
+        self.replies = []  # the probe's stdout, as the host sent it back
+        self.accesses = []  # (identity, command, path) for each file the probe tested or read
         self.applied = []
         self.aliases = []
         self.logins = []
@@ -49,32 +147,33 @@ class FakeHost:
         assert check.returncode == 0, f"bash -n: {check.stderr}\n{script}"
         if 'echo "hostname=' in script:
             self.probes += 1
-            return self.probe(script)
+            return self.probe(host, script)
         self.applied.append(script)
         self.apply(script)
         return ""
 
-    def probe(self, script):
-        line = next(l for l in script.splitlines() if l.startswith("name="))
-        values = dict(part.strip().split("=", 1) for part in line.split(";"))
-        name, dk = (shlex.split(values[k])[0] if shlex.split(values[k]) else "" for k in ("name", "dk"))
-        out = ["hostname=host"]
-        out += [f"passwd={user}:x:{u}:{g}::{home}:{shell}" for user, (u, g, home, shell) in self.passwd.items()]
-        out += [f"grp={group}:x:{gid}:{','.join(members)}" for group, (gid, members) in self.groups.items()]
-        out += [f"sudoers={l}" for l in self.lines(f"/etc/sudoers.d/90-{name}")]
+    def probe(self, host, script):
+        """Run the probe under bash as the real ssh() would see it: stdout back, or a refusal."""
+        assert "[[" not in script and not re.search(r"<\s*\"?[$/]", script), "the fake cannot model this read"
         grants = "".join(text for path, text in self.files.items() if path.startswith("/etc/sudoers"))
-        if name in self.passwd and re.search(rf"^{re.escape(name)} .*NOPASSWD: *ALL *$", grants, re.M):
-            out.append("sudo_nopasswd=yes")
-        if name in self.passwd:
-            ssh_dir = self.passwd[name][2] + "/.ssh"
-            out += [f"key={l}" for l in self.lines(f"{ssh_dir}/authorized_keys")]
-            if dk:
-                if f"{ssh_dir}/id_ed25519_{dk}" in self.files:
-                    out.append("deploy_private=yes")
-                out += [f"deploy_public={l}" for l in self.lines(f"{ssh_dir}/id_ed25519_{dk}.pub")]
-                if f"Host {dk}.github.com" in self.lines(f"{ssh_dir}/config"):
-                    out.append("deploy_alias=yes")
-        return "\n".join(out) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            state, log = Path(tmp) / "state.json", Path(tmp) / "accesses"
+            homes = {user: home for user, (_, _, home, _) in self.passwd.items()}
+            state.write_text(json.dumps({"files": self.files, "links": self.links, "homes": homes, "log": str(log)}))
+            env = dict(os.environ, FAKE_PY=sys.executable, FAKE_FS=FAKE_FS, FAKE_STATE=str(state),
+                       FAKE_PASSWD="\n".join(f"{user}:x:{u}:{g}::{home}:{shell}"
+                                             for user, (u, g, home, shell) in self.passwd.items()),
+                       FAKE_GROUP="\n".join(f"{group}:x:{gid}:{','.join(members)}"
+                                            for group, (gid, members) in self.groups.items()),
+                       FAKE_NOPASSWD=" ".join(user for user in self.passwd
+                                              if re.search(rf"^{re.escape(user)} .*NOPASSWD: *ALL *$", grants, re.M)))
+            done = subprocess.run(["bash", "-s"], input=FAKE_SHELL + script, capture_output=True, text=True, env=env)
+            if log.exists():
+                self.accesses += [tuple(line.split(" ", 2)) for line in log.read_text().splitlines()]
+        self.replies.append(done.stdout)
+        if done.returncode != 0:  # as cu.ssh() reports a remote failure
+            raise cu.Refusal(f"on {host}, exit {done.returncode}: {(done.stderr or done.stdout).strip()}")
+        return done.stdout
 
     def lines(self, path):
         return self.files[path].splitlines() if path in self.files else []
@@ -220,11 +319,67 @@ class HomeWrites(Case):
                 self.assertEqual(code, 0, out)
                 script = self.host.applied[-1]
                 self.assertNotIn("chown", script)
+                # Every command that names a path in the home, a test such as [ -s included,
+                # starts with sudo -u: the command begins after the last ;, |, &&, $(, if, then or [.
                 for line in script.splitlines():
-                    if "$home" in line and not line.startswith("home="):
-                        self.assertIn(f"sudo -u {name}", line)
+                    for path in re.finditer(r'"\$home', line):
+                        command = re.split(r"\$\(|;|\||&&|\bif\b|\bthen\b|\[ ", line[:path.start()])[-1]
+                        self.assertTrue(command.lstrip().startswith(f"sudo -u {name} "), line)
                 self.assertIn((name, wrote), [(u, p.rsplit("/", 1)[1]) for u, p in self.host.writers])
         self.assertEqual({user for user, _ in self.host.writers}, {"alice", "svc"})
+
+
+class HomeReads(Case):
+    """Root never tests or reads inside the account's home either: a symlink the account planted
+    there would have root print, or answer a question about, a file the account cannot read."""
+
+    def setUp(self):
+        super().setUp()
+        self.host.files["/etc/shadow"] = SHADOW
+        self.host.files["/root/.ssh/authorized_keys"] = "".join(k + "\n" for k in KEYS)
+
+    def assertNothingLeaked(self, out):
+        for secret in ("NOTAHASH", *KEYS):
+            self.assertFalse(any(secret in reply for reply in self.host.replies), secret)
+        self.assertNotIn("NOTAHASH", out)
+
+    def test_a_normal_home_is_tested_and_read_as_the_account(self):
+        self.run_script(HOST, "svc", "--uid", "703", "--deploy-key", "app", "--apply")
+        code, out = self.run_script(HOST, "svc", "--uid", "703", "--deploy-key", "app")
+        self.assertEqual(code, 0, out)
+        in_home = [(who, command, path) for who, command, path in self.host.accesses if path.startswith("/var/lib/svc/")]
+        self.assertEqual({path.rsplit("/", 1)[1] for _, _, path in in_home},
+                         {"authorized_keys", "id_ed25519_app", "id_ed25519_app.pub", "config"})
+        self.assertEqual({who for who, _, _ in in_home}, {"svc"})
+
+    def test_a_symlinked_authorized_keys_is_read_as_the_account_and_refused(self):
+        self.run_script(HOST, "alice", "--uid", "1001", "--apply")
+        self.host.links["/home/alice/.ssh/authorized_keys"] = "/etc/shadow"
+        code, out = self.run_script(HOST, "alice", "--uid", "1001", "--github", "alice")
+        self.assertEqual(code, 2, out)
+        self.assertIn("alice cannot read /home/alice/.ssh/authorized_keys in its own home", out)
+        self.assertNothingLeaked(out)
+
+    def test_a_symlinked_ssh_directory_is_not_read_by_root(self):
+        self.run_script(HOST, "alice", "--uid", "1001", "--apply")
+        self.host.links["/home/alice/.ssh"] = "/root/.ssh"
+        code, out = self.run_script(HOST, "alice", "--uid", "1001", "--github", "alice")
+        self.assertEqual(code, 1, out)
+        self.assertIn("ADD      authorized_keys  2 of 2 keys", out)  # root's keys are not alice's
+        self.assertNothingLeaked(out)
+
+    def test_a_symlinked_deploy_key_or_config_is_read_as_the_account_and_refused(self):
+        for link, path in (("id_ed25519_app.pub", "/etc/shadow"), ("config", "/etc/app-config")):
+            with self.subTest(link=link):
+                self.setUp()
+                self.run_script(HOST, "svc", "--uid", "703", "--apply")
+                self.host.files["/etc/app-config"] = "Host app.github.com\n"
+                self.host.links[f"/var/lib/svc/.ssh/{link}"] = path
+                code, out = self.run_script(HOST, "svc", "--uid", "703", "--deploy-key", "app")
+                self.assertEqual(code, 2, out)
+                self.assertIn(f"svc cannot read /var/lib/svc/.ssh/{link} in its own home", out)
+                self.assertNotIn("ok       ssh alias", out)
+                self.assertNothingLeaked(out)
 
 
 class Service(Case):

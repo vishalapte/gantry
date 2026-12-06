@@ -86,7 +86,11 @@ the old uid would be orphaned and the services running as it would break.
 Rows: `ok` already so, `CREATE` makes it, `ADD` adds a group membership or keys, `EDIT`
 replaces the sudoers file (the note shows the old line), `CONFLICT` cannot be applied. Exit 0
 conforms or was applied and verified, 1 changes pending, a conflict, or a failed verify, 2
-could not decide (a bad argument, ssh, sudo, or the GitHub keys).
+could not decide (a bad argument, ssh, sudo, the GitHub keys, or a file in the account's
+`~/.ssh` the account cannot read).
+
+Inside the account's home, every test, read and write runs as the account (`sudo -u <name>`),
+never as root, so a symlink the account placed there reaches only what the account could.
 
 ## What it leaves alone
 

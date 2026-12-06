@@ -55,8 +55,8 @@ Rows printed
 Exit
   0  done, or already so
   1  changes pending (dry run), a conflict, or the check after --apply failed
-  2  refused: a bad argument, an unknown host key, ssh or sudo failed, or the GitHub keys
-     could not be read
+  2  refused: a bad argument, an unknown host key, ssh or sudo failed, the GitHub keys
+     could not be read, or the account cannot read a file in its own ~/.ssh
 """
 
 import argparse
@@ -173,10 +173,20 @@ def ssh(host, user, script, alias=None):
     return done.stdout
 
 
+def as_account(user):
+    """The prefix for every command that tests, reads or writes inside an account's home: run it
+    as the account (`user`, a shell word), never as root. The account owns its home, so a symlink
+    it planted there reaches only what the account itself could read or write."""
+    return f"sudo -u {user}"
+
+
 def probe_script(name, deploy_key):
     """Read-only: print what the host holds as key=value lines, every account and group included,
-    so the plan can find the name, who holds a uid or gid, and the next free uid."""
+    so the plan can find the name, who holds a uid or gid, and the next free uid. Inside the
+    account's home it tests and reads as the account (as_account); a file there the account
+    cannot read stops the probe, and the run refuses."""
     q = shlex.quote
+    u = as_account('"$name"')
     return "\n".join([
         "set -u",
         f"name={q(name)}; dk={q(deploy_key or '')}",
@@ -189,13 +199,16 @@ def probe_script(name, deploy_key):
         "  echo sudo_nopasswd=yes",
         "fi",
         'home=$(getent passwd "$name" | cut -d: -f6)',
+        'unreadable() { echo "$name cannot read $1 in its own home" >&2; exit 1; }',
         'if [ -n "$home" ]; then',
-        '  if [ -f "$home/.ssh/authorized_keys" ]; then sed "s/^/key=/" "$home/.ssh/authorized_keys"; fi',
+        f'  a="$home/.ssh/authorized_keys"; if {u} test -f "$a"; then {u} sed "s/^/key=/" "$a" || unreadable "$a"; fi',
         '  if [ -n "$dk" ]; then',
-        '    if [ -f "$home/.ssh/id_ed25519_$dk" ]; then echo deploy_private=yes; fi',
-        '    if [ -f "$home/.ssh/id_ed25519_$dk.pub" ]; then sed "s/^/deploy_public=/" "$home/.ssh/id_ed25519_$dk.pub"; fi',
-        '    if [ -f "$home/.ssh/config" ] && grep -qxF "Host $dk.github.com" "$home/.ssh/config"; then',
-        "      echo deploy_alias=yes",
+        '    k="$home/.ssh/id_ed25519_$dk"; c="$home/.ssh/config"',
+        f'    if {u} test -f "$k"; then echo deploy_private=yes; fi',
+        f'    if {u} test -f "$k.pub"; then {u} sed "s/^/deploy_public=/" "$k.pub" || unreadable "$k.pub"; fi',
+        f'    if {u} test -f "$c"; then',
+        f'      {u} grep -qxF "Host $dk.github.com" "$c"; found=$?',  # 0 found, 1 not, else unreadable
+        '      if [ "$found" = 0 ]; then echo deploy_alias=yes; elif [ "$found" != 1 ]; then unreadable "$c"; fi',
         "    fi",
         "  fi",
         "fi",
@@ -351,12 +364,12 @@ def plan(args, state, keys):
 
 
 def append_lines(path, words, user):
-    """Shell that appends one line per word (each already quoted) to `path` as `user`, first
-    ending a last line that has no newline. As `user`, not root: the account owns its home, so
-    a symlink it planted there reaches only what the account itself could write."""
-    as_user = f"sudo -u {user}"
+    """Shell that appends one line per word (each already quoted) to `path` as `user`
+    (as_account), first ending a last line that has no newline. A missing or empty file has no
+    last byte, so tail prints nothing and no newline is added."""
+    as_user = as_account(user)
     return [
-        f'if [ -s {path} ] && [ -n "$({as_user} tail -c1 {path})" ]; then echo | {as_user} tee -a {path} >/dev/null; fi',
+        f'if [ -n "$({as_user} tail -c1 {path} 2>/dev/null)" ]; then echo | {as_user} tee -a {path} >/dev/null; fi',
         f"printf '%s\\n' {' '.join(words)} | {as_user} tee -a {path} >/dev/null",
     ]
 
@@ -365,6 +378,7 @@ def apply_script(args, rows, keys, state):
     """One bash script, run as root, that makes every CREATE, ADD and EDIT row true."""
     q = shlex.quote
     name, uid = q(args.name), str(args.uid)
+    u = as_account(name)  # everything under the home runs as the account, never as root
     todo = {row.item for row in rows if row.action in ("CREATE", "ADD", "EDIT")}
     out = ["set -euo pipefail"]
     if "account" in todo:
@@ -376,8 +390,7 @@ def apply_script(args, rows, keys, state):
     out.append(f"home=$(getent passwd {name} | cut -d: -f6)")
     ssh_dir = '"$home/.ssh"'
     if todo & {"authorized_keys", "deploy key", "ssh alias"}:
-        # Everything under the home is written as the account, never as root (append_lines).
-        out.append(f"sudo -u {name} install -d -m 700 {ssh_dir}")
+        out.append(f"{u} install -d -m 700 {ssh_dir}")
     if "sudo group" in todo:
         out.append(f"usermod -aG sudo {name}")
     if "sudoers" in todo:
@@ -392,11 +405,11 @@ def apply_script(args, rows, keys, state):
         present = {key_id(line) for line in state["key"]}
         auth = '"$home/.ssh/authorized_keys"'
         out += append_lines(auth, [q(k) for k in keys if key_id(k) not in present], name)
-        out.append(f"sudo -u {name} chmod 600 {auth}")
+        out.append(f"{u} chmod 600 {auth}")
     if "deploy key" in todo:
         key = f'"$home/.ssh/id_ed25519_{args.deploy_key}"'
         comment = q(f"{args.deploy_key}@{state.get('hostname', 'host')}")
-        out.append(f"sudo -u {name} ssh-keygen -q -t ed25519 -N '' -f {key} -C {comment}")
+        out.append(f"{u} ssh-keygen -q -t ed25519 -N '' -f {key} -C {comment}")
     if "ssh alias" in todo:
         config = '"$home/.ssh/config"'
         # Double quotes on IdentityFile: the host's shell writes the real home path. The key
@@ -404,7 +417,7 @@ def apply_script(args, rows, keys, state):
         block = [q(f"Host {args.deploy_key}.github.com"), q("    HostName github.com"), q("    User git"),
                  f'"    IdentityFile $home/.ssh/id_ed25519_{args.deploy_key}"', q("    IdentitiesOnly yes")]
         out += append_lines(config, block, name)
-        out.append(f"sudo -u {name} chmod 600 {config}")
+        out.append(f"{u} chmod 600 {config}")
     return "\n".join(out) + "\n"
 
 
