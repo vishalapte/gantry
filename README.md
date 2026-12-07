@@ -389,7 +389,13 @@ drafted; SES sets the Date.
 ### DMARC
 
 `dmarc` reads the messages whose To header names a dmarc@ or dmarc+<tag>@ address, on any domain, for what each
-holds; a report sent to any other address, such as security@, is not read.
+holds; a report sent to any other address, such as security@, is not read. Anyone can send to
+that address, so a report is reviewed only when the receiving server's own
+Authentication-Results says `dkim=pass` for a domain aligned with its From domain (the same
+domain, or one under the other). That header is the topmost one, with the ones directly below it
+from the same server, and only from a server in `TRUSTED_RECEIVERS` in
+`skills/qux-mail/mail_dmarc.py` (Fastmail and Gmail); ARC results are not read. Any other report
+is not opened, and the output lists it under UNAUTHENTICATED by its From address.
 An aggregate report (RFC 7489) is XML, zipped, gzipped or bare, read from its bytes whatever its label says; a
 failure report (RFC 6591) is a multipart/report with a `message/feedback-report` part. A
 report kept in two mailboxes counts once. The output runs threats, failure reports, holes,
@@ -406,8 +412,10 @@ then statistics: blocked attempts, and counts by domain, reporter, month and sen
   reported, nor is a sender whose newest passing mail passed DKIM: it may be fixed since.
 - Exit 1 on a recent high threat, a recent failure report, or a high hole.
 
-Each report is untrusted: decompressed size is capped at 50 MB, and an attachment that will
-not open is counted as unparseable without hiding the others in the same message.
+Each report is untrusted: an attachment's decompressed size is capped at 50 MB, all members of
+a zip together, and a zip may hold at most 16 XML members. An attachment past either limit, or
+one that will not open (an encrypted or deflate64 zip member included), is counted as
+unparseable without hiding the others in the same message.
 
 ### Environment variables
 

@@ -90,13 +90,16 @@ matches whole. A flag is its field's query (`--from X` is `from:(X)`), so the fl
 6. Then report every failure report, then every hole with its severity and detail.
 7. Then give the statistics in at most five lines: totals, blocked attempts per domain, the busiest domains and reporters.
 8. IF the output lists OTHER DMARC MAIL, THEN name those messages; the verb reads no summary email.
-9. IF a hole is a published policy, THEN say it is as of the report date, not today's DNS.
-10. IF the owner asks to fix a hole, THEN read the live record with `/qux-porkbun-domain` first.
-11. Change nothing yourself: the verb is read-only, and a DNS change is the owner's.
-12. IF the exit code is 2, THEN report the refusal message; do not work around it.
+9. IF the output lists UNAUTHENTICATED, THEN name those senders; their reports were not reviewed.
+10. IF a hole is a published policy, THEN say it is as of the report date, not today's DNS.
+11. IF the owner asks to fix a hole, THEN read the live record with `/qux-porkbun-domain` first.
+12. Change nothing yourself: the verb is read-only, and a DNS change is the owner's.
+13. IF the exit code is 2, THEN report the refusal message; do not work around it.
 
 **Why:** the reports are the messages whose To header names a dmarc@ or dmarc+<tag>@ address, on any domain;
-a report sent to any other address is not read. A threat is a sender that failed DMARC while using the domain and that the owner can act on: "high"
+a report sent to any other address is not read. Anyone can send to that address, so a report is
+reviewed only when the receiving server saw a DKIM pass for its From domain; a forged one could
+mark a spoofer's IP as passing. A threat is a sender that failed DMARC while using the domain and that the owner can act on: "high"
 when a receiver delivered it, "low" when the same IP also passed (a legitimate sender failing some
 of the time, such as a forward). A stranger whose every message was quarantined or rejected is the
 policy working: it is counted as blocked in the statistics, not as a threat.

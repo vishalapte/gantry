@@ -6,7 +6,9 @@ messages it sent as the domain, and whether DKIM and SPF passed and aligned. A f
 (RFC 6591, the `ruf` address) is one message that failed, as a multipart/report with a
 message/feedback-report part. The reports are the messages whose To header names a dmarc@
 or dmarc+<tag>@ address, on any domain; each is read for what it holds, and no other message
-is opened.
+is opened. Anyone can send to that address, so a report is reviewed only when the receiving
+server's own Authentication-Results says DKIM passed for its From domain; any other is skipped
+and listed by sender.
 
 The analysis puts threats first: senders that failed DMARC while using the domain and were
 delivered, or the domain's own senders failing. A stranger whose every message was quarantined
@@ -26,8 +28,8 @@ import zipfile
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from email import policy
-from email.parser import BytesParser, HeaderParser
-from email.utils import getaddresses
+from email.parser import BytesHeaderParser, BytesParser, HeaderParser
+from email.utils import getaddresses, parseaddr
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -35,7 +37,9 @@ from mail_eml import decode_hdr, header_values, parse_mail_date, read_head
 from mail_search import _accounts, _walk, parse_day
 from mail_store import Refusal
 
-MAX_XML = 50 << 20  # bytes one decompressed report may reach; a larger one is skipped as unparseable
+MAX_XML = 50 << 20  # bytes one attachment may reach decompressed, all its zip members together;
+# a larger one is skipped as unparseable
+MAX_MEMBERS = 16  # XML members one zip attachment may hold; one with more is skipped as unparseable
 RECENT_DAYS = 30  # a failure this many days before today, or fewer, is recent
 QUIET_DAYS = 60  # a domain with no report for longer than this has lost its monitoring, and
 # a hole whose newest evidence is older than this is not reported: it may long since be fixed
@@ -43,6 +47,11 @@ QUIET_DAYS = 60  # a domain with no report for longer than this has lost its mon
 # the local part of the address a report is sent to: dmarc@ or dmarc+<tag>@, on any domain
 _DMARC_LOCAL = re.compile(r"dmarc(?:\+[a-z0-9_]+)?")
 _DMARC_WORD = re.compile(r"(?<![a-z])dmarc", re.I)  # not Landmarc
+
+# The receivers whose Authentication-Results are believed: the servers that took the mail into
+# the store's mailboxes. An authserv-id matches an entry, or a host under it: Fastmail writes
+# phl-mx-NN.messagingengine.com, Gmail mx.google.com. A mailbox on another host needs a line.
+TRUSTED_RECEIVERS = ("messagingengine.com", "mx.google.com")
 
 
 # --------------------------------------------------------------------------- #
@@ -58,10 +67,75 @@ def sent_to_dmarc(head: bytes) -> bool:
                for _, addr in getaddresses([to]) if "@" in addr)
 
 
-def _bounded(stream) -> bytes:
-    data = stream.read(MAX_XML + 1)
-    if len(data) > MAX_XML:
-        raise ValueError(f"report larger than {MAX_XML} bytes decompressed")
+def _under(host: str, domain: str) -> bool:
+    """Whether host is domain or a name under it, on a label boundary."""
+    return bool(host) and (host == domain or host.endswith("." + domain))
+
+
+_COMMENT = re.compile(r"\([^()]*\)")
+
+
+def _results(value: str) -> tuple[str, list[tuple[str, str, dict]]]:
+    """One Authentication-Results value (RFC 8601) as its authserv-id and each
+    (method, result, {ptype.property: value}); comments and quoted strings are dropped."""
+    text = re.sub(r'"[^"]*"', '""', " ".join(value.split()))
+    while _COMMENT.search(text):
+        text = _COMMENT.sub(" ", text)
+    head, *parts = text.split(";")
+    found = []
+    for part in parts:
+        tokens = part.split()
+        if not tokens or "=" not in tokens[0]:
+            continue
+        method, _, result = tokens[0].partition("=")
+        props, rest = {}, iter(tokens[1:])
+        for token in rest:
+            key, eq, val = token.partition("=")
+            if eq:
+                props[key.lower()] = (val or next(rest, "")).lower()
+        found.append((method.lower(), result.lower(), props))
+    return (head.split() or [""])[0].lower(), found
+
+
+def authenticated(head: bytes) -> tuple[str, bool]:
+    """The From address, and whether the receiver saw a DKIM pass aligned with its domain.
+
+    Read from the topmost Authentication-Results header and the ones directly below it from
+    the same authserv-id: a receiver prepends its own (RFC 8601 section 4.1), so a header the
+    sender wrote sits below the receiver's Received line and never joins that run. If the
+    topmost is not from a TRUSTED_RECEIVERS host, nothing lower is believed. Only `dkim`
+    results count; ARC results are not read. The signer is header.d, else header.i's domain
+    (Gmail writes only header.i); it aligns when it is the From domain or one is under the
+    other (relaxed alignment, RFC 7489 section 3.1.1, without a public-suffix list).
+    """
+    items = BytesHeaderParser(policy=policy.compat32).parsebytes(head).items()
+    froms = [str(v) for k, v in items if k.lower() == "from"]
+    address = parseaddr(decode_hdr(froms[0]))[1].lower() if froms else ""
+    domain = address.rpartition("@")[2]
+    ars = [i for i, (k, _) in enumerate(items) if k.lower() == "authentication-results"]
+    if len(froms) != 1 or not domain or not ars:
+        return address, False
+    authserv = _results(str(items[ars[0]][1]))[0]
+    if not any(_under(authserv, host) for host in TRUSTED_RECEIVERS):
+        return address, False
+    for key, value in items[ars[0]:]:
+        if key.lower() != "authentication-results":
+            break
+        sid, results = _results(str(value))
+        if sid != authserv:
+            break
+        for method, result, props in results:
+            signer = props.get("header.d") or props.get("header.i", "").rpartition("@")[2]
+            if method == "dkim" and result == "pass" and (_under(domain, signer) or _under(signer, domain)):
+                return address, True
+    return address, False
+
+
+def _bounded(stream, budget: int) -> bytes:
+    """The stream's bytes, or ValueError past `budget`: what is left of the attachment's MAX_XML."""
+    data = stream.read(budget + 1)
+    if len(data) > budget:
+        raise ValueError(f"attachment larger than {MAX_XML} bytes decompressed")
     return data
 
 
@@ -72,17 +146,22 @@ def _part_xml(data: bytes) -> list[bytes]:
     """The XML documents one attachment holds: its zip members, its gunzipped bytes, or itself.
 
     The format is read from the bytes, not the label: Mimecast sends a zip as application/gzip.
+    A zip's members share one MAX_XML budget, and one holding more than MAX_MEMBERS XML members
+    raises ValueError before any is read.
     """
     if data[:4] == b"PK\x03\x04":
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
-            found = []
-            for member in zf.namelist():
-                if member.lower().endswith(".xml"):
-                    with zf.open(member) as fh:
-                        found.append(_bounded(fh))
+            members = [m for m in zf.namelist() if m.lower().endswith(".xml")]
+            if len(members) > MAX_MEMBERS:
+                raise ValueError(f"zip holds {len(members)} XML members, more than {MAX_MEMBERS}")
+            found, left = [], MAX_XML
+            for member in members:
+                with zf.open(member) as fh:
+                    found.append(_bounded(fh, left))
+                left -= len(found[-1])
             return found
     if data[:2] == b"\x1f\x8b":
-        return [_bounded(gzip.GzipFile(fileobj=io.BytesIO(data)))]
+        return [_bounded(gzip.GzipFile(fileobj=io.BytesIO(data)), MAX_XML)]
     if _XML_START.match(data) and b"feedback" in data[:4096]:
         return [data]
     return []
@@ -185,9 +264,13 @@ def parse_failure(msg) -> list[dict]:
 
 def collect(store: Path, account=None, lo: date | None = None,  # pylint: disable=too-many-locals
             hi: date | None = None) -> dict:
-    """Every report in the store: aggregates deduplicated by (reporter, report id), failures."""
+    """Every report in the store: aggregates deduplicated by (reporter, report id), failures.
+
+    A report the receiver did not authenticate is not opened; it is counted by its From address.
+    """
     accounts = _accounts(account, store)
     scanned = candidates = unparseable = duplicates = 0
+    unauthenticated: Counter = Counter()
     aggregates: dict[tuple, dict] = {}
     failures: list[dict] = []
     others: list[dict] = []
@@ -201,6 +284,10 @@ def collect(store: Path, account=None, lo: date | None = None,  # pylint: disabl
         if not sent_to_dmarc(head):
             continue
         candidates += 1
+        sender, trusted = authenticated(head)
+        if not trusted:
+            unauthenticated[sender or "(no From)"] += 1
+            continue
         src = str(path)
         try:
             with open(path, "rb") as fh:
@@ -234,7 +321,8 @@ def collect(store: Path, account=None, lo: date | None = None,  # pylint: disabl
                 others.append({"date": _day(msg),
                                "from": " ".join(decode_hdr(msg.get("From", "")).split()),
                                "subject": " ".join(subject.split()), "account": acct, "src": src})
-        except (zipfile.BadZipFile, OSError, EOFError, ET.ParseError, ValueError, LookupError):
+        except (zipfile.BadZipFile, OSError, EOFError, ET.ParseError, ValueError, LookupError,
+                RuntimeError):
             unparseable += 1  # a report that will not open is counted, never fatal
     reports = [r for r in aggregates.values() if _in_range(r["end"], lo, hi)]
     failures = [f for f in failures if _in_range(f["date"], lo, hi)]
@@ -242,18 +330,21 @@ def collect(store: Path, account=None, lo: date | None = None,  # pylint: disabl
     return {
         "scanned": scanned, "candidates": candidates, "unparseable": unparseable,
         "duplicates": duplicates, "reports": reports, "failures": failures, "others": others,
+        "unauthenticated": sorted(({"from": a, "messages": n} for a, n in unauthenticated.items()),
+                                  key=lambda r: (-r["messages"], r["from"])),
     }
 
 
 def _reports_in(msg):
     """Each XML document in the message, or None for an attachment that would not open.
 
-    One bad attachment does not hide the good ones beside it.
+    One bad attachment does not hide the good ones beside it. zipfile raises RuntimeError for an
+    encrypted member, and its subclass NotImplementedError for a method it lacks, such as deflate64.
     """
     for data in _xml_blobs(msg):
         try:
             yield from _part_xml(data)
-        except (zipfile.BadZipFile, OSError, EOFError, ValueError):
+        except (zipfile.BadZipFile, OSError, EOFError, ValueError, RuntimeError):
             yield None
 
 
@@ -264,7 +355,7 @@ def _day(msg, arrival: str = "") -> str:
             when = parse_mail_date(raw)
             if when is not None:
                 return when.astimezone(timezone.utc).date().isoformat()
-        except (TypeError, ValueError, IndexError):
+        except (TypeError, ValueError, IndexError, OverflowError):  # OverflowError: past 9999 in UTC
             continue
     return ""
 
@@ -507,6 +598,7 @@ def dmarc(*, store: Path, account=None, domain=None, after=None,  # pylint: disa
     sources = failed_sources(reports, today, days)
     stats = statistics(reports)
     stats["blocked"] = blocked(sources)
+    stats["unauthenticated"] = found["unauthenticated"]
     return {
         "today": today.isoformat(),
         "recent_days": days,
@@ -515,6 +607,7 @@ def dmarc(*, store: Path, account=None, domain=None, after=None,  # pylint: disa
         "candidates": found["candidates"],
         "unparseable": found["unparseable"],
         "duplicates": found["duplicates"],
+        "unauthenticated": sum(r["messages"] for r in found["unauthenticated"]),
         "threats": threats(sources),
         "failure_reports": failures,
         "holes": holes(reports, today, QUIET_DAYS),

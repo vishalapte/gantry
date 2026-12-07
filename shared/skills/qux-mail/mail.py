@@ -60,7 +60,8 @@ Verbs
   send     with N, show draft N as it will go; with N --apply, send it through SES. With message
            args and no N, run draft first, then show the new draft. --apply takes only a draft
            number, so what goes out is the draft that was shown
-  dmarc    read the DMARC reports in the store, the mail sent to dmarc@ or dmarc+<tag>@
+  dmarc    read the DMARC reports in the store, the mail sent to dmarc@ or dmarc+<tag>@ that the
+           receiving server saw DKIM-signed by its From domain
            (aggregate XML zipped, gzipped or bare; RFC 6591 failure reports), and rank them: threats (failed DMARC and
            delivered, or a sender that also passes), holes (p=none, pct below 100, sp=none,
            senders passing on SPF alone, domains whose reports stopped), then statistics, which
@@ -482,14 +483,20 @@ def print_dmarc(result):
     print(f"TOP SENDERS (by messages; {len(senders)} of {len(stats['senders'])})")
     _table(["Domain", "DKIM/SPF domain", "Msgs", "Failed"],
            [[s["domain"], s["sender"], s["messages"], s["failing"]] for s in senders], right=(2, 3))
+    if stats["unauthenticated"]:
+        print()
+        print("UNAUTHENTICATED: sent to a dmarc address, but the receiver saw no DKIM pass for the From "
+              "domain; not reviewed")
+        _table(["From", "Messages"], [[u["from"], u["messages"]] for u in stats["unauthenticated"]], right=(1,))
     if result["other_dmarc_mail"]:
         print()
         print("OTHER DMARC MAIL: names DMARC but holds no report; read it yourself")
         _table(["Date", "From", "Subject"],
                [[o["date"], o["from"], o["subject"]] for o in result["other_dmarc_mail"]])
     print()
-    print(f"{result['scanned']} .eml scanned, {result['candidates']} read in full, "
-          f"{result['unparseable']} unparseable, {result['duplicates']} duplicate reports skipped.")
+    print(f"{result['scanned']} .eml scanned, {result['candidates']} sent to a dmarc address, "
+          f"{result['unauthenticated']} unauthenticated, {result['unparseable']} unparseable, "
+          f"{result['duplicates']} duplicate reports skipped.")
 
 
 # --- the command line -------------------------------------------------------------------

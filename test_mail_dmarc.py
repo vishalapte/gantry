@@ -7,6 +7,8 @@ Every domain, address and IP here is made up (example.org, documentation ranges)
 
 import gzip
 import io
+import re
+import struct
 import sys
 import unittest
 import zipfile
@@ -51,6 +53,24 @@ def zipped(xml):
     return buf.getvalue()
 
 
+def zip_of(members, *, flag=0, method=None):
+    """A stored zip of (name, bytes) members, its headers patched to set a general-purpose flag
+    (1: encrypted) or a compression method (9: deflate64) that zipfile will not read."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, data in members:
+            zf.writestr(name, data)
+    raw = bytearray(buf.getvalue())
+    for sig, flag_at, method_at in ((b"PK\x03\x04", 6, 8), (b"PK\x01\x02", 8, 10)):
+        i = raw.find(sig)
+        while i >= 0:
+            raw[i + flag_at] |= flag
+            if method is not None:
+                raw[i + method_at:i + method_at + 2] = struct.pack("<H", method)
+            i = raw.find(sig, i + 4)
+    return bytes(raw)
+
+
 def message(subject, *, attach=None, ctype=("application", "gzip"), name="r.xml.gz", html=None):
     msg = EmailMessage()
     msg["From"] = "noreply-dmarc@rcv.example"
@@ -79,11 +99,28 @@ def failure_report(feedback_type="auth-failure"):
             f"--{b}--\r\n").encode()
 
 
+FASTMAIL = "phl-mx-01.messagingengine.com"  # the authserv-id Fastmail writes, as a real report carries
+
+
+def signed_by(domain):
+    """Fastmail's Authentication-Results for a message DKIM-signed by domain and by the forwarder."""
+    return (f"Authentication-Results: {FASTMAIL}; dkim2=none (no signatures found); "
+            f"dkim=pass (1024-bit rsa key sha256) header.d=forwardemail.net header.i=@forwardemail.net; "
+            f"dkim=pass (2048-bit rsa key sha256) header.d={domain} header.i=@{domain}")
+
+
 class DmarcCase(MailCase):
-    def put(self, raw, *, account="dmarc@example.org", name="a", month="2026/11"):
+    def put(self, raw, *, account="dmarc@example.org", name="a", month="2026/11", auth=True):
         """Store a report as ingest would: given a Message-ID `<name@rcv.example>`, as a stored
-        message carries, filed under messages/<month>/ by the stem of its bytes."""
+        message carries, filed under messages/<month>/ by the stem of its bytes.
+
+        `auth` is the receiver's header prepended above it: True for a DKIM pass by the From
+        domain, False for none, or the header lines themselves."""
         eol = b"\r\n" if b"\r\n" in raw else b"\n"
+        if auth is True:
+            auth = signed_by(re.search(rb"^From:[^\n]*@([\w.-]+)", raw, re.M | re.I)[1].decode())
+        if auth:
+            raw = eol.join(line.encode() for line in auth.splitlines()) + eol + raw
         raw = b"Message-ID: <" + name.encode() + b"@rcv.example>" + eol + raw
         folder = self.root / account / "messages" / month
         folder.mkdir(parents=True, exist_ok=True)
@@ -148,14 +185,115 @@ class FindingReports(DmarcCase):
         self.assertEqual(result["unparseable"], 1)
         self.assertEqual(result["stats"]["total"]["reports"], 0)
 
-    def test_mail_that_is_not_a_report_is_not_read_in_full(self):
+    def test_a_zip_past_the_budget_across_members_or_the_member_limit_is_unparseable(self):
+        one = report_xml(records=[("192.0.2.1", 1, "none", "pass", "pass", D)], rid="good")
+        three = [(f"{i}.xml", report_xml(records=[("192.0.2.1", 1, "none", "pass", "pass", D)], rid=f"m{i}"))
+                 for i in range(3)]  # each under the budget alone, past it together
+        seventeen = [(f"{i}.xml", b"<a/>") for i in range(17)]  # one past the 16 allowed
+        self.put(message("Report Domain: example.org", attach=gzip.compress(one)), name="good")
+        self.put(message("Report Domain: example.org", attach=zip_of(three), name="r.zip"), name="big")
+        self.put(message("Report Domain: example.org", attach=zip_of(seventeen), name="r.zip"), name="many")
+        with mock.patch.object(dmarc, "MAX_XML", 2 * len(three[0][1]) + len(three[0][1]) // 2):
+            result = self.scan()
+        self.assertEqual(result["unparseable"], 2)
+        self.assertEqual(result["stats"]["total"]["reports"], 1)
+
+    def test_an_encrypted_or_deflate64_zip_member_is_unparseable_not_fatal(self):
+        xml = report_xml(records=[("192.0.2.1", 1, "none", "pass", "pass", D)])
+        self.put(message("Report Domain: example.org", attach=gzip.compress(xml)), name="good")
+        self.put(message("Report Domain: example.org", attach=zip_of([("r.xml", xml)], flag=1), name="r.zip"),
+                 name="encrypted")
+        self.put(message("Report Domain: example.org", attach=zip_of([("r.xml", xml)], method=9), name="r.zip"),
+                 name="deflate64")
+        result = self.scan()
+        self.assertEqual(result["unparseable"], 2)
+        self.assertEqual(result["stats"]["total"]["reports"], 1)
+
+    def test_a_date_past_9999_in_utc_has_no_day_and_does_not_end_the_run(self):
+        raw = message("Weekly DMARC Report").replace(
+            b"Date: Tue, 03 Nov 2026 01:00:00 +0000", b"Date: Fri, 31 Dec 9999 23:00:00 -1200", 1)
+        self.put(raw)
+        rows = self.scan()["other_dmarc_mail"]
+        self.assertEqual([(r["subject"], r["date"]) for r in rows], [("Weekly DMARC Report", "")])
+
+    def test_landmarc_in_the_subject_of_mail_to_dmarc_is_not_dmarc_mail(self):
         msg = EmailMessage()
-        msg["From"], msg["Subject"] = "friend@example.net", "Brunch at Landmarc"
+        msg["From"], msg["To"] = "friend@example.net", "dmarc@example.org"
+        msg["Subject"] = "Brunch at Landmarc"
         msg.set_content("see you")
         self.put(msg.as_bytes())
         result = self.scan()
-        self.assertEqual(result["candidates"], 0)
+        self.assertEqual(result["candidates"], 1)
         self.assertEqual(result["other_dmarc_mail"], [])
+
+    def test_a_forged_report_is_skipped_and_counted_by_its_sender(self):
+        def report(sender, rid):
+            raw = message("Report Domain: example.org", attach=gzip.compress(
+                report_xml(records=[("192.0.2.1", 1, "none", "pass", "pass", D)], rid=rid)))
+            return raw.replace(b"From: noreply-dmarc@rcv.example", b"From: " + sender.encode(), 1)
+
+        self.put(report("noreply-dmarc@rcv.example", "good"), name="good")
+        forged = {
+            "no-header@rcv1.example": False,
+            "untrusted@rcv2.example": "Authentication-Results: mx.attacker.example; dkim=pass header.d=rcv2.example",
+            "forwarder@google.com": (f"Authentication-Results: {FASTMAIL}; "
+                                     "dkim=pass header.d=forwardemail.net header.i=@forwardemail.net"),
+            "failed@rcv4.example": f"Authentication-Results: {FASTMAIL}; dkim=fail header.d=rcv4.example",
+            "noreply@rcv5.example": f"Authentication-Results: {FASTMAIL}; dkim=pass header.d=cv5.example",
+            "arc@rcv6.example": (f"Authentication-Results: {FASTMAIL}; arc=pass; "
+                                 "x-arc-dkim=pass header.i=@rcv6.example; dkim2=pass header.d=rcv6.example"),
+        }
+        for sender, auth in forged.items():
+            self.put(report(sender, sender), name=sender.partition("@")[0], auth=auth)
+        # the sender's own header, below the receiver's Received line, claiming a pass
+        lower = report("below@rcv7.example", "below").replace(
+            b"From: below@rcv7.example",
+            b"From: below@rcv7.example\nAuthentication-Results: " + FASTMAIL.encode()
+            + b"; dkim=pass header.d=rcv7.example", 1)
+        self.put(lower, name="below", auth=(f"Authentication-Results: {FASTMAIL}; dkim=none\n"
+                                            f"Received: from mx1.forwardemail.net by {FASTMAIL}"))
+        # a mailbox on an unlisted host: nothing below its receiver's header is believed
+        elsewhere = report("elsewhere@rcv8.example", "elsewhere").replace(
+            b"From: elsewhere@rcv8.example",
+            b"From: elsewhere@rcv8.example\nAuthentication-Results: " + FASTMAIL.encode()
+            + b"; dkim=pass header.d=rcv8.example", 1)
+        self.put(elsewhere, name="elsewhere", auth="Authentication-Results: mx.other.example; dkim=none")
+        result = self.scan()
+        self.assertEqual(result["stats"]["total"]["reports"], 1)
+        self.assertEqual(result["unauthenticated"], 8)
+        self.assertEqual(sorted(u["from"] for u in result["stats"]["unauthenticated"]),
+                         sorted([*forged, "below@rcv7.example", "elsewhere@rcv8.example"]))
+
+    def test_a_correctly_signed_report_is_reviewed(self):
+        def report(sender, rid):
+            raw = message("Report Domain: example.org", attach=gzip.compress(
+                report_xml(records=[("192.0.2.1", 1, "none", "pass", "pass", D)], rid=rid)))
+            return raw.replace(b"From: noreply-dmarc@rcv.example", b"From: " + sender.encode(), 1)
+
+        signed = {
+            "noreply-dmarc@rcv.example": signed_by("rcv.example"),  # forwarder first, reporter later
+            "noreply-dmarc-support@google.com": ("Authentication-Results: mx.google.com; "
+                                                 "dkim=pass header.i=@google.com header.s=20230601"),
+            "dmarcreport@microsoft.com": signed_by("notification.microsoft.com"),
+            "reports@mail.rcv8.example": signed_by("rcv8.example"),
+            "split@rcv9.example": (f"Authentication-Results: {FASTMAIL}; x-ptr=pass\n"
+                                   f"Authentication-Results: {FASTMAIL}; bimi=none\n"
+                                   f"Authentication-Results: {FASTMAIL}; dkim=pass header.d=rcv9.example"),
+        }
+        for sender, auth in signed.items():
+            self.put(report(sender, sender), name=sender.partition("@")[0], auth=auth)
+        result = self.scan()
+        self.assertEqual(result["stats"]["total"]["reports"], len(signed))
+        self.assertEqual(result["unauthenticated"], 0)
+
+    def test_a_forged_pass_does_not_downgrade_a_threat(self):
+        spoofer = "198.51.100.7"
+        self.put(message("Report Domain: example.org", attach=gzip.compress(report_xml(
+            records=[(spoofer, 5, "none", "fail", "fail", "attacker.example")], rid="real"))), name="real")
+        self.put(message("Report Domain: example.org", attach=gzip.compress(report_xml(
+            records=[(spoofer, 1, "none", "pass", "pass", D)], rid="forged"))), name="forged", auth=False)
+        threat = [t for t in self.scan()["threats"] if t["source_ip"] == spoofer]
+        self.assertEqual([(t["severity"], t["seen_passing"]) for t in threat], [("high", False)])
 
     def test_a_report_sent_to_dmarc_is_read_whatever_its_subject_and_sender(self):
         msg = EmailMessage()
