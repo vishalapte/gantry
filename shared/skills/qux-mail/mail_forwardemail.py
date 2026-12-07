@@ -1,12 +1,15 @@
 """Forward Email (forwardemail.net) for mail_configure.py: the records it asks for, read from the
-`zone_file` field of its domain object, never from a list kept here, so a change on Forward
-Email's side reaches the zone without editing this file. Adds the domain to Forward Email when
---apply asks for it. It reads the zone as neutral records and names no DNS provider.
+`zone_file` field of its domain object and held to the ones qux-dns/records/forwardemail.toml
+declares: any other is refused. It names no DNS provider.
+
+A domain not on Forward Email has no zone_file, so the run that adds it (--apply) writes no DNS;
+the next dry run shows the records, the issued key and token included, and --apply writes those.
 
 zone_file is built by helpers/get-zone-file.js in the forwardemail.net repo: `name. ttl IN TYPE
 data` per line, names absolute, TXT quoted in 255-character strings.
 """
 
+import re
 import sys
 from pathlib import Path
 
@@ -21,23 +24,15 @@ import mail_dns  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "qux-forwardemail"))
 import forwardemail_client as fc  # noqa: E402
 
-# Apex TXT values that set up receiving: the forwarding rule, and the verification every use needs.
-RECEIVE_TXT = ("forward-email=", "forward-email-site-verification=")
-VERIFICATION = "forward-email-site-verification="
-# Forward Email's own hosts are this name and the names under it: its MX, its return path, its
-# SPF include. A domain not yet on the account has no zone_file to read them from, so an MX here
-# is never another mail host's; and the zone_file is trusted to point nowhere else (own_host).
-FE_DOMAIN = "forwardemail.net"
+ISSUED = "<issued>"  # in forwardemail.toml: a part Forward Email makes for each domain
 FREE = "free"  # the plan that receives only: its zone_file has no SPF, DKIM or return path
 
 
 def parse_zone(text, domain):
     """Forward Email's zone_file as neutral records (dns_records.Record).
 
-    The reply is the perimeter where an API's text becomes DNS writes, so a line is refused
-    (exit 2, the line named) when a field does not parse, and when it would point the domain
-    anywhere but Forward Email (trusted): an MX or CNAME whose target is not its own host, or
-    an SPF record naming anything else.
+    The reply is the perimeter where an API's text becomes DNS writes, so a line whose fields do
+    not parse is refused (exit 2, the line named), and split() refuses a record not declared.
     """
     records = []
     for line in text.splitlines():
@@ -45,13 +40,9 @@ def parse_zone(text, domain):
         if not line or line.startswith(";"):
             continue
         try:
-            record = read_line(line, domain)
+            records.append(read_line(line, domain))
         except ValueError as err:
             raise Refusal(f"cannot read zone_file line: {line}") from err
-        why = trusted(record)
-        if why:
-            raise Refusal(f"Forward Email's zone_file {why}, not Forward Email's own: {line}")
-        records.append(record)
     if not records:
         raise Refusal("Forward Email returned an empty zone_file")
     return records
@@ -80,24 +71,6 @@ def read_line(line, domain):
     return dr.normalize(Record(dr.to_sub(name, domain), rtype, data, prio, int(ttl)))
 
 
-def trusted(record):
-    """Why `record` from the zone_file points outside Forward Email, or "" when it does not:
-    an MX or CNAME target, or an SPF term (include:, redirect=, a, mx, ip4, ip6, ptr, exists)
-    that is not one of its own hosts (own_host), or an `all` that lets other senders pass
-    (only -all and ~all are kept). Every other TXT (verification, forwarding,
-    DKIM, DMARC, which canon() replaces) is kept as it is."""
-    if record.type in ("MX", "CNAME") and not own_host(record.content):
-        return f"points {record.type} {record.sub or '@'} at {record.content}"
-    if record.type == "TXT" and dr.is_spf(record.content):
-        for term in record.content.split()[1:]:
-            body = term.lstrip("+").lower()
-            kind, _, host = body.partition(":") if body.startswith("include:") else body.partition("=")
-            if body in ("-all", "~all") or kind in ("include", "redirect") and own_host(host):
-                continue
-            return f"puts {term} in the SPF record"
-    return ""
-
-
 def mail_records(records):
     """The zone_file's records that mail needs to flow: the MX, every TXT (verification,
     forwarding, SPF, DKIM, DMARC) and the return-path CNAME (fe-bounces). The SRV and the
@@ -106,39 +79,47 @@ def mail_records(records):
     return [r for r in records if r.type in ("MX", "TXT") or r.type == "CNAME" and r.sub.endswith("bounces")]
 
 
-def split(records):
-    """(send records, receive records) from the zone_file's records. Receiving is the apex MX and the apex
-    TXT values in RECEIVE_TXT; sending is every other record. The verification TXT is in both,
-    because Forward Email checks it for any use of the domain."""
-    def receives(r):
-        return r.sub == "" and (r.type == "MX" or r.type == "TXT" and r.content.startswith(RECEIVE_TXT))
+def declares(row, record):
+    """True when `row` (mail_dns.Row) declares `record`: the same type and priority, and the same
+    name and content but for the <issued> parts. An issued part of a name stays in its label; one
+    of a value holds no space and no ';', so it cannot add a tag or a term."""
+    def same(want, have, issued):
+        return re.fullmatch(issued.join(re.escape(part) for part in want.split(ISSUED)), have)
 
-    send = [r for r in records if not receives(r) or r.content.startswith(VERIFICATION)]
-    return send, [r for r in records if receives(r)]
+    want = row.record
+    return bool((want.type, want.prio) == (record.type, record.prio) and same(want.sub, record.sub, "[a-z0-9-]+")
+                and same(want.content, record.content, r"[^\s;]+"))
+
+
+def split(records, domain):
+    """(send records, receive records) of `records`, as the row of forwardemail.toml that declares
+    each says. A record no row declares is refused (exit 2), named, before any DNS write; a row
+    declares one record unless it repeats, so a second DKIM key is refused too."""
+    rows, send, receive = mail_dns.published("forwardemail", domain), [], []
+    for record in records:
+        row = next((row for row in rows if declares(row, record)), None)
+        if row is None:
+            prio = f" prio={record.prio}" if record.type == "MX" else ""
+            raise Refusal("Forward Email's zone_file asks for a record that qux-dns/records/forwardemail.toml does "
+                          f"not declare: {record.type} {record.sub or '@'} {record.content}{prio}")
+        if not row.repeats:
+            rows.remove(row)
+        for use, found in (("send", send), ("receive", receive)):
+            if use in row.uses:
+                found.append(record)
+    return send, receive
 
 
 def canon(records, domain):
     """The zone_file's records with its DMARC record replaced by gantry's canon
-    (mail_dns.DMARC_CANON): Forward Email's sends the reports to its own address, away from
+    (mail_dns.dmarc_canon): Forward Email's sends the reports to its own address, away from
     the dmarc@ mailbox qux-mail-dmarc reads."""
     return [r._replace(content=mail_dns.dmarc_canon(domain)) if r.type == "TXT" and dr.is_dmarc(r.content) else r
             for r in records]
 
 
-def own_host(host):
-    """True when `host` is Forward Email's: FE_DOMAIN or a name under it."""
-    return host == FE_DOMAIN or host.endswith("." + FE_DOMAIN)
-
-
-def real_mx(current, placeholder):
-    """The apex MX that are neither the DNS provider's placeholders (`placeholder`) nor Forward
-    Email's: another mail host's."""
-    return [r for r in current if (r.sub, r.type) == ("", "MX") and not placeholder(r) and not own_host(r.content)]
-
-
-def refuse_free(domain, added=False):
-    was = f"; {domain} was added to Forward Email on it" if added else ""
-    raise Refusal(f"Forward Email's free plan does not send, so --send has nothing to write{was}. "
+def refuse_free():
+    raise Refusal("Forward Email's free plan does not send, so --send has nothing to write. "
                   "Run --receive alone, or choose a paid plan (--plan enhanced_protection or team)")
 
 
@@ -162,45 +143,35 @@ class ForwardEmailService:
         """(send records, receive records, stop) from the domain's zone_file: stop is the exit
         code when the run stops here, else None.
 
-        A domain not on Forward Email is added only by --apply with --send or --receive. With
-        --receive and another mail host's MX at the apex, it is added and the DNS is left
-        untouched unless --force is given: its MX are replaced only by --force. --send on the
-        free plan is refused (exit 2): that plan does not send.
+        A domain not on Forward Email is added by --apply with --send or --receive, and the run
+        stops there: no DNS is written that a dry run has not shown. --send on the free plan is
+        refused (exit 2): that plan does not send.
         """
         if ctx.send and ctx.args.plan == FREE:
-            refuse_free(ctx.domain)
+            refuse_free()
         fe = self.client(ctx)
         info = fe.domain(ctx.domain)
-        added = info is None  # by this run, when it goes on past the dry run
-        held = real_mx(ctx.current, ctx.zone.placeholder) if ctx.receive or ctx.report else []
         if info is None:
             print(f"Forward Email: {ctx.domain} is not on the account.")
-            for r in held:
-                print(f"  MX {r.content} prio={r.prio}: another mail host's; {dr.FORCE}")
-            if not ctx.apply or ctx.report:
+            if not ctx.apply:
                 how = "--send or --receive with --apply" if ctx.report else "--apply"
-                then = (f"; without --force no {ctx.zone.label} record changes" if held and not ctx.force else
-                        " and writes the DNS records it returns")
-                print(f"A run with {how} adds it{then}.")
+                print(f"A run with {how} adds it there and writes no DNS. The next dry run shows its DNS records.")
                 return [], [], 1
             settings = {"plan": ctx.args.plan} if ctx.args.plan else {}
             if ctx.args.catchall is not None:
                 settings["catchall"] = fc.value_of("catchall", ctx.args.catchall)
             info = fe.create_domain(ctx.domain, settings)
-            print(f"Forward Email: added {ctx.domain} (plan {info.get('plan', '?')}).")
-        else:
-            print(f"Forward Email: {ctx.domain} is on the account (plan {info.get('plan', '?')}).")
+            print(f"Forward Email: added {ctx.domain} (plan {info.get('plan', '?')}). No DNS written.")
+            print("Run again without --apply to see its DNS records, then with --apply to write them.")
+            return [], [], 1
+        print(f"Forward Email: {ctx.domain} is on the account (plan {info.get('plan', '?')}).")
         if info.get("plan") == FREE:
             if ctx.send:
-                refuse_free(ctx.domain, added)
+                refuse_free()
             print("Forward Email: the free plan does not send; only receiving is set.")
-        if added and held and not ctx.force:
-            print(f"{ctx.zone.label}: no change; another mail host's MX hold the domain. "
-                  "Run again with --apply --force to replace them.")
-            return [], [], 1
         if not info.get("zone_file"):
             raise Refusal("Forward Email returned no zone_file; the API key's user must be an admin of the domain")
-        send, receive = split(canon(mail_records(parse_zone(info["zone_file"], ctx.domain)), ctx.domain))
+        send, receive = split(canon(mail_records(parse_zone(info["zone_file"], ctx.domain)), ctx.domain), ctx.domain)
         return send, receive, None
 
     def by_hand(self, domain, send, receive):

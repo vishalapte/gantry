@@ -72,7 +72,8 @@ Verbs
            with --apply, and prints each write as it lands. Records mail does not use are left
            alone. Another mail host's MX, a DMARC other than gantry's canon
            (v=DMARC1; p=reject; pct=100; rua=mailto:dmarc@<domain>) and a DMARC delete change
-           only with --force. Prints the steps at the service that only its console can do
+           only with --force. Prints the steps at the service that only its console can do.
+           A domain not on Forward Email is only added there by --apply; the next dry run shows its DNS
 
 Exit
   0  done, nothing to do, or printed

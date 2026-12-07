@@ -179,20 +179,22 @@ writes records that change nothing that resolves.
 7. IF any other row is `CONFLICT`, THEN report it; the run never removes a record of another type.
 8. IF a row is `HELD`, THEN show it: it is written only once the `CONFLICT` at its name is cleared.
 9. IF a row is `CREATE`, `EDIT` or `DELETE`, THEN show the owner every such row as a table.
-10. IF Forward Email says the domain is not on the account, THEN tell the owner `--apply` adds it, with `--plan` and `--catchall`.
+10. IF Forward Email says the domain is not on the account, THEN tell the owner `--apply` only adds it, with `--plan` and `--catchall`, and writes no DNS.
 11. After you show the rows, ask the owner with AskUserQuestion, in the same turn: "Apply" or "Do not apply".
 12. IF step 4 showed a held record, THEN offer "Apply and replace (--force)", "Apply, keep them" and "Do not apply".
 13. IF the owner chooses "Apply" or "Apply, keep them", THEN run the same command with `--apply`.
 14. IF the owner chooses "Apply and replace (--force)", THEN run it with `--apply --force`.
 15. IF the owner chooses anything else, THEN stop and write nothing.
 16. After `--apply`, paste the final output and the exit code, and show the steps it prints last.
-17. IF the exit code is 2, THEN report the refusal message; do not work around it.
-18. IF Forward Email's verify-records says `NOT verified` after a clean apply, THEN wait a few minutes and run the dry run again.
-19. IF the owner asks to undo an apply, THEN run `python3.14 ~/.claude/skills/qux-porkbun/porkbun.py history <domain>`.
-20. Then dry-run `porkbun.py restore <domain> <point> --prune` with the point taken before the apply, and ask before `--apply`.
+17. IF that `--apply` added the domain to Forward Email, THEN start again at step 2: the dry run now shows its DNS records.
+18. IF the exit code is 2, THEN report the refusal message; do not work around it.
+19. IF Forward Email's verify-records says `NOT verified` after a clean apply, THEN wait a few minutes and run the dry run again.
+20. IF the owner asks to undo an apply, THEN run `python3.14 ~/.claude/skills/qux-porkbun/porkbun.py history <domain>`.
+21. Then dry-run `porkbun.py restore <domain> <point> --prune` with the point taken before the apply, and ask before `--apply`.
 
-**Why:** `--apply` changes public DNS and can add the domain to Forward Email, and invoking the
-skill does not approve rows the owner has not seen. Replacing another host's MX moves where the
+**Why:** `--apply` changes public DNS or adds the domain to Forward Email, never both in one run:
+Forward Email makes the DKIM key and the verification token when the domain is added, and invoking
+the skill does not approve rows the owner has not seen. Replacing another host's MX moves where the
 domain's mail arrives, so it is changed only with `--force`, after the owner has seen it. gantry
 has one canon DMARC record, `v=DMARC1; p=reject; pct=100; rua=mailto:dmarc@<domain>`, whose
 reports reach the dmarc@ mailbox `dmarc` reads: writing it over any DMARC needs no `--force`;
@@ -208,6 +210,7 @@ What the run does with each record:
 - A record that differs from what the service publishes, or from the canon DMARC, is fixed.
 - An MX whose host the service lists keeps its record, and only its priority is edited.
 - A record that is missing is created.
+- A record Forward Email asks for that `qux-dns/records/forwardemail.toml` does not declare is refused, exit 2.
 
 | Service | `--send` | `--receive` | Printed to do by hand |
 |---|---|---|---|

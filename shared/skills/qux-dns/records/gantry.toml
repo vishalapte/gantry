@@ -1,0 +1,6 @@
+# gantry's own DNS policy, the same for every mail service. Read by qux-mail/mail_dns.py.
+# {domain} is the domain.
+
+# The canon DMARC record: what any DMARC may be brought to without --force, and the only DMARC a
+# write may hold without it. Its reports reach the dmarc@ mailbox.
+dmarc = "v=DMARC1; p=reject; pct=100; rua=mailto:dmarc@{domain}"

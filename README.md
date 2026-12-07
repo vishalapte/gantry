@@ -291,7 +291,7 @@ The dry run lists every row, and a write held behind a `CONFLICT` at its name sh
 | Service | `--send` writes | `--receive` writes | Source |
 |---|---|---|---|
 | `fastmail` | three DKIM CNAMEs, the SPF include | its two MX | Fastmail's "Manual DNS configuration" |
-| `forwardemail` | from Forward Email's zone file, what mail needs: SPF, DKIM, return path, verification TXT, the canon DMARC; not its SRV or autoconfig/autodiscover CNAMEs. Refused on the free plan, which does not send | the MX and verification TXT, then Forward Email's verify-records | the zone file; `--apply` adds the domain there |
+| `forwardemail` | from Forward Email's zone file, what mail needs: SPF, DKIM, return path, verification TXT, the canon DMARC; not its SRV or autoconfig/autodiscover CNAMEs. Refused on the free plan, which does not send | the MX and verification TXT, then Forward Email's verify-records | the zone file, held to `forwardemail.toml`; for a domain not there yet, `--apply` only adds it and the next dry run shows its records |
 
 A Fastmail run ends with the steps its API cannot do, such as adding the domain at Fastmail.
 
@@ -299,7 +299,13 @@ A Fastmail run ends with the steps its API cannot do, such as adding the domain 
 (`mail_fastmail.py`, `mail_forwardemail.py`) says which records it wants and names no provider;
 a provider module (`porkbun_client.py`) reads and writes a zone and knows no mail; gantry's mail
 policy, the canon DMARC and the `--force` rule, is `qux-mail/mail_dns.py`. A new service or
-provider is one module and one row.
+provider is one module, one row and one records file.
+
+The records themselves are data, one file per provider, DNS or service, in
+`shared/skills/qux-dns/records/`: `porkbun.toml` (its placeholders), `fastmail.toml`,
+`forwardemail.toml`, and `gantry.toml` for the canon DMARC. Forward Email's reply supplies the
+values it issues for a domain; a record it asks for that its file does not declare is refused,
+so when Forward Email changes a record, edit the file.
 
 **Credentials:** Porkbun's, and for `forwardemail` the
 [Forward Email credentials](#credentials-1).

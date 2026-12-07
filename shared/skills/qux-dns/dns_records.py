@@ -6,16 +6,23 @@ code import it.
 
 The RFC rules that hold for any DNS live here: one CNAME alone at its name (RFC 1034), one SPF
 record (RFC 7208) and one DMARC record (RFC 7489) per name.
+
+The records a DNS provider or a mail service has of its own are data, not code: one file each,
+records/<owner>.toml, which the owner's module reads with declared().
 """
 
+import functools
 import re
 import sys
+import tomllib
 from collections import namedtuple
 from pathlib import Path
 from typing import Protocol
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import api_client  # noqa: E402
+
+RECORDS = Path(__file__).resolve().parent / "records"
 
 # One DNS record: `sub` is the name without the domain ("" is the apex), `content` in one form
 # (normalize: no trailing dot, TXT unquoted, SRV as "weight port target"), `id` the provider's.
@@ -136,6 +143,17 @@ def to_sub(fqdn, domain):
 
 
 # --- records --------------------------------------------------------------------------
+
+
+@functools.cache
+def declared(owner):
+    """records/<owner>.toml, as a dict: the records of one DNS provider, mail service or gantry
+    itself. Read on first use, so a run that needs none of it never fails on it."""
+    path = RECORDS / f"{owner}.toml"
+    try:
+        return tomllib.loads(path.read_text())
+    except (OSError, ValueError) as err:
+        raise api_client.Refusal(f"cannot read {path}: {err}") from err
 
 
 def normalize(record):

@@ -1,0 +1,24 @@
+# The records Forward Email may have gantry write. Its reply (a domain's zone_file) gives the values;
+# a record of the reply that no row here declares is refused. When Forward Email changes a record,
+# runs refuse until this file is edited. Read by qux-mail/mail_forwardemail.py.
+#
+# From forwardemail.net's source, 2026-12-07: helpers/get-zone-file.js, and for the DKIM selector
+# and the return path app/models/domains.js and config/index.js.
+#
+# for: what the record serves, "send", "receive" or both. name: "@" is the domain itself.
+# <issued>: a part Forward Email makes for each domain. {dmarc}: gantry.toml's, written in place of
+# Forward Email's own, whose reports would go to Forward Email. prio: an MX's priority.
+# A row declares one record, or any number with repeats = true.
+
+records = [
+  { for = ["receive"],         type = "MX",    name = "@", value = "mx1.forwardemail.net", prio = 0 },
+  { for = ["receive"],         type = "MX",    name = "@", value = "mx2.forwardemail.net", prio = 0 },
+  # Forward Email checks the verification for any use of the domain.
+  { for = ["send", "receive"], type = "TXT",   name = "@", value = "forward-email-site-verification=<issued>" },
+  # The free plan's forwarding rules, in place of the verification.
+  { for = ["receive"],         type = "TXT",   name = "@", value = "forward-email=<issued>", repeats = true },
+  { for = ["send"],            type = "TXT",   name = "@", value = "v=spf1 include:spf.forwardemail.net -all" },
+  { for = ["send"],            type = "TXT",   name = "fe-<issued>._domainkey", value = "v=DKIM1; k=rsa; p=<issued>;" },
+  { for = ["send"],            type = "CNAME", name = "fe-bounces", value = "forwardemail.net" },
+  { for = ["send"],            type = "TXT",   name = "_dmarc", value = "{dmarc}" },
+]

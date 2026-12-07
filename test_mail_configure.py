@@ -427,80 +427,109 @@ class ZoneFile(unittest.TestCase):
 
     def test_receiving_is_the_mx_and_the_forwarding_txt_and_verification_is_in_both(self):
         records = mf.parse_zone(ZONE + f'{D}.  3600 IN TXT   "forward-email=alice@example.net"\n', D)
-        send, receive = mf.split(records)
+        send, receive = mf.split(mf.canon(mf.mail_records(records), D), D)
         self.assertEqual(sorted((r.type, r.content) for r in receive),
                          [("MX", "mx1.forwardemail.net"), ("MX", "mx2.forwardemail.net"),
                           ("TXT", "forward-email-site-verification=AbCdEf1234"),
                           ("TXT", "forward-email=alice@example.net")])
-        self.assertEqual(len(send), WANTED - 2)
-        self.assertIn("forward-email-site-verification=AbCdEf1234", [r.content for r in send])
-        self.assertNotIn("MX", [r.type for r in send])
+        self.assertEqual(sorted((r.sub, r.type, r.content) for r in send),
+                         [("", "TXT", "forward-email-site-verification=AbCdEf1234"),
+                          ("", "TXT", "v=spf1 include:spf.forwardemail.net -all"), ("_dmarc", "TXT", CANON),
+                          ("fe-a1b2c3._domainkey", "TXT", DKIM), ("fe-bounces", "CNAME", "forwardemail.net")])
 
 
 class ForwardEmail(Configure):
     service = "forwardemail"
 
 
+# The writes that bring porkbun_new_domain() to send and receive at Forward Email, as (action, type,
+# name, content): what the dry run must show and --apply must write, no more and no less.
+NINE = sorted([
+    ("DELETE", "ALIAS", "", "pixie.porkbun.com"),
+    ("DELETE", "TXT", "", "v=spf1 include:_spf.porkbun.com ~all"),
+    ("EDIT", "MX", "", "mx1.forwardemail.net"),
+    ("EDIT", "MX", "", "mx2.forwardemail.net"),
+    ("CREATE", "TXT", "", "forward-email-site-verification=AbCdEf1234"),
+    ("CREATE", "TXT", "", "v=spf1 include:spf.forwardemail.net -all"),
+    ("CREATE", "TXT", "fe-a1b2c3._domainkey", DKIM),
+    ("CREATE", "CNAME", "fe-bounces", "forwardemail.net"),
+    ("EDIT", "TXT", "_dmarc", CANON),
+])
+
+
 class NewDomain(ForwardEmail):
-    """A domain not on Forward Email (issue 5): added only by --apply, and its Porkbun DNS
-    written only when no other mail host's MX are there, or with --force."""
+    """A domain not on Forward Email (issue 5): the run that adds it writes no DNS, whatever the zone
+    holds, so every DNS write has been shown by a dry run, its issued values included."""
 
-    def test_a_dry_run_reports_it_and_writes_nothing(self):
-        apis = FakeApis(porkbun_new_domain())
-        code, out = self.run_script(apis, "--send", "--receive")
-        self.assertEqual(code, 1)
-        self.assertIn(f"{D} is not on the account", out)
-        self.assertIn("A run with --apply adds it and writes the DNS records it returns", out)
-        self.assertEqual(apis.writes, [])
+    def rows(self, steps):
+        return sorted((s.action, s.record.type, s.record.sub, s.record.content) for s in steps
+                      if s.action in dr.CHANGES)
 
-    def test_a_dry_run_names_another_hosts_mx_and_says_force_replaces_them(self):
-        apis = FakeApis(another_mail_host())
-        code, out = self.run_script(apis, "--send", "--receive")
-        self.assertEqual(code, 1)
-        self.assertIn("MX mx.example.net prio=10: another mail host's; needs --force", out)
-        self.assertIn("without --force no Porkbun record changes", out)
-        self.assertEqual(apis.writes, [])
+    def test_a_dry_run_says_apply_adds_it_and_writes_no_dns(self):
+        for argv, how in ((("--send", "--receive"), "--apply"), ((), "--send or --receive with --apply")):
+            with self.subTest(argv=argv):
+                apis = FakeApis(porkbun_new_domain())
+                code, out = self.run_script(apis, *argv)
+                self.assertEqual(code, 1)
+                self.assertIn(f"{D} is not on the account", out)
+                self.assertIn(f"A run with {how} adds it there and writes no DNS", out)
+                self.assertEqual(apis.writes, [])
 
-    def test_with_only_porkbuns_placeholders_apply_adds_it_and_writes_its_dns(self):
-        apis = FakeApis(porkbun_new_domain())
-        code, out = self.run_script(apis, "--send", "--receive", "--apply")
+    def test_apply_only_adds_it(self):
+        for zone in (porkbun_new_domain(), another_mail_host(), fe_mx(10), []):
+            for argv in (("--send",), ("--receive",), ("--send", "--receive"), ("--send", "--receive", "--force")):
+                with self.subTest(zone=zone, argv=argv):
+                    apis = FakeApis(zone)
+                    code, out = self.run_script(apis, *argv, "--apply")
+                    self.assertEqual(code, 1, out)
+                    self.assertEqual(apis.writes, [("fe-create", {"domain": D})])
+                    self.assertIn("No DNS written", out)
+                    self.assertNotIn("verify-records", out)
+
+    def test_the_next_dry_run_shows_the_nine_writes_and_apply_makes_those(self):
+        apis, shown, written = FakeApis(porkbun_new_domain()), [], []
+        self.run_script(apis, "--send", "--receive", "--apply")
+        show, write = dr.show, pc.Porkbun.write
+        dr.show = lambda steps, domain: (shown.append(list(steps)), show(steps, domain))
+        pc.Porkbun.write = lambda zone, step: (written.append(step), write(zone, step))
+        try:
+            code, out = self.run_script(apis, "--send", "--receive")
+            self.assertEqual(code, 1, out)
+            self.assertEqual(self.rows(shown[0]), NINE)
+            self.assertEqual(written, [])
+            code, out = self.run_script(apis, "--send", "--receive", "--apply")
+        finally:
+            dr.show, pc.Porkbun.write = show, write
         self.assertEqual(code, 0, out)
-        self.assertEqual(apis.writes[0], ("fe-create", {"domain": D}))
-        self.assertEqual(apis.find("MX"), ["mx1.forwardemail.net", "mx2.forwardemail.net"])
-        self.assertEqual(apis.find("TXT", "fe-a1b2c3._domainkey"), [DKIM])
+        self.assertEqual(self.rows(written), NINE)
         self.assertIn("verify-records: verified", out)
 
-    def test_with_another_hosts_mx_apply_adds_it_and_changes_no_porkbun_record(self):
+    def test_another_hosts_mx_stay_without_force_once_it_is_added(self):
         apis = FakeApis(another_mail_host())
-        code, out = self.run_script(apis, "--send", "--receive", "--apply")
+        self.run_script(apis, "--receive", "--apply")
+        code, out = self.run_script(apis, "--receive")
+        self.assertIn("another mail host; needs --force", out)
+        code, out = self.run_script(apis, "--receive", "--apply")
         self.assertEqual(code, 1, out)
-        self.assertEqual(apis.writes, [("fe-create", {"domain": D})])
-        self.assertIn("Porkbun: no change; another mail host's MX hold the domain", out)
-
-    def test_with_another_hosts_mx_apply_force_replaces_them(self):
-        apis = FakeApis(another_mail_host())
-        code, out = self.run_script(apis, "--send", "--receive", "--apply", "--force")
-        self.assertEqual(code, 0, out)
-        self.assertEqual(apis.find("MX"), ["mx1.forwardemail.net", "mx2.forwardemail.net"])
-
-    def test_send_alone_adds_it_writes_the_sending_records_and_leaves_the_mx(self):
-        apis = FakeApis(another_mail_host())
-        code, out = self.run_script(apis, "--send", "--apply")
-        self.assertEqual(code, 0, out)
-        self.assertEqual(apis.writes[0], ("fe-create", {"domain": D}))
         self.assertEqual(apis.find("MX"), ["mx.example.net"])
-        self.assertEqual(apis.find("TXT", "fe-a1b2c3._domainkey"), [DKIM])
-        self.assertNotIn("verify-records", out)
-        self.assertFalse([c for c in apis.fe_calls if c[1].endswith("/verify-records")])
+
+    def test_an_account_on_the_free_plan_is_told_so_by_the_next_dry_run(self):
+        apis = FakeApis(porkbun_new_domain(), plan="free", zone=FREE_ZONE)
+        code, out = self.run_script(apis, "--send", "--apply")
+        self.assertEqual((code, apis.writes), (1, [("fe-create", {"domain": D})]), out)
+        code, out = self.run_script(apis, "--send")
+        self.assertEqual(code, 2, out)
+        self.assertIn("free plan does not send", out)
 
 
 class Apply(ForwardEmail):
     def setUp(self):
         super().setUp()
         self.apis = FakeApis(porkbun_new_domain())
-        self.code, self.out = self.run_script(self.apis, "--send", "--receive", "--apply", "--catchall", "false")
+        for _ in ("adds the domain", "writes its DNS"):
+            self.code, self.out = self.run_script(self.apis, "--send", "--receive", "--apply", "--catchall", "false")
 
-    def test_creates_the_domain_converges_and_verifies(self):
+    def test_creates_the_domain_then_converges_and_verifies(self):
         self.assertEqual(self.code, 0, self.out)
         self.assertEqual(self.apis.writes[0], ("fe-create", {"domain": D, "catchall": False}))
         self.assertIn("After apply: 0 rows not ok", self.out)
@@ -717,23 +746,6 @@ class MxByHost(ForwardEmail):
         self.assertNotIn("another mail host", out)
 
 
-class OwnMxBeforeTheDomainIsAdded(ForwardEmail):
-    """Rule 2: Forward Email's MX are never another mail host's, even before the domain is on it."""
-
-    def test_a_dry_run_does_not_call_them_another_hosts(self):
-        apis = FakeApis(fe_mx(10))
-        code, out = self.run_script(apis, "--receive")
-        self.assertEqual(code, 1, out)
-        self.assertNotIn("another mail host", out)
-        self.assertIn("A run with --apply adds it and writes the DNS records it returns", out)
-
-    def test_apply_adds_it_and_sets_their_priority_without_force(self):
-        apis = FakeApis(fe_mx(10))
-        code, out = self.run_script(apis, "--receive", "--apply")
-        self.assertEqual(code, 0, out)
-        self.assertEqual(mx(apis), [("mx1.forwardemail.net", 0), ("mx2.forwardemail.net", 0)])
-
-
 class OnlyWhatMailNeeds(ForwardEmail):
     """Rule 3: the zone file's SRV and autoconfig CNAME are not written; ones there stay."""
 
@@ -890,7 +902,7 @@ class Docs(unittest.TestCase):
     """Rule 9: the help states the canon whole; the skill keeps the prerequisites, undo and exit 2."""
 
     def test_the_help_states_the_canon_in_full(self):
-        self.assertIn(md.DMARC_CANON.format(domain="<domain>"), mail.__doc__)
+        self.assertIn(md.dmarc_canon("<domain>"), mail.__doc__)
 
     def test_the_skill_keeps_prerequisites_undo_and_the_exit_2_rule(self):
         text = (SKILLS / "qux-mail" / "SKILL.md").read_text()
@@ -1069,17 +1081,48 @@ OWN_SPF = quoted("v=spf1 include:spf.forwardemail.net -all")
 
 
 class Perimeter(ForwardEmail):
-    """Forward Email's zone_file is where an API reply becomes DNS writes: a line that points the
-    domain anywhere but Forward Email, or whose fields do not parse, is refused (exit 2), named,
-    and nothing is written."""
+    """Forward Email's zone_file is where an API reply becomes DNS writes: a record that
+    records/forwardemail.toml does not declare, or a line whose fields do not parse, is refused
+    (exit 2), named, by the dry run as by --apply, and nothing is written."""
 
     def refused(self, zone, named):
-        apis = FakeApis(porkbun_new_domain(), fe_exists=True, zone=zone)
-        code, out = self.run_script(apis, "--send", "--receive", "--apply")
-        self.assertEqual(code, 2, out)
-        self.assertNotIn("Traceback", out)
-        self.assertIn(named, out)
-        self.assertEqual(apis.writes, [])
+        for argv in ((), ("--send", "--receive"), ("--send", "--receive", "--apply")):
+            apis = FakeApis(porkbun_new_domain(), fe_exists=True, zone=zone)
+            code, out = self.run_script(apis, *argv)
+            self.assertEqual(code, 2, out)
+            self.assertNotIn("Traceback", out)
+            self.assertIn(named, out)
+            self.assertEqual(apis.writes, [])
+
+    def test_a_txt_the_file_does_not_declare_is_refused(self):
+        for name, value in (("_acme-challenge.", "token"), ("", "google-site-verification=other"),
+                            ("evil._domainkey.", DKIM), ("fe-a.b._domainkey.", DKIM), ("_dmarc.www.", FE_DMARC),
+                            ("www.", "forward-email-site-verification=AbCdEf1234")):
+            with self.subTest(name=name, value=value):
+                self.refused(ZONE + f"{name}{D}.  3600 IN TXT   {quoted(value)}\n",
+                             "does not declare: TXT " + (name.rstrip(".") or "@"))
+
+    def test_a_second_record_for_a_row_is_refused(self):
+        for name, value in (("fe-d4e5f6._domainkey.", DKIM), ("", "forward-email-site-verification=Other"),
+                            ("", "v=spf1 include:spf.forwardemail.net -all")):
+            with self.subTest(name=name, value=value):
+                self.refused(ZONE + f"{name}{D}.  3600 IN TXT   {quoted(value)}\n", "does not declare: TXT")
+
+    def test_an_issued_value_adds_no_tag(self):
+        for dkim in ("v=DKIM1; k=rsa; p=AAAA; t=y;", "v=DKIM1; k=rsa; p=AAAA;t=y;", "v=DKIM1; k=rsa; p=;"):
+            with self.subTest(dkim=dkim):
+                self.refused(ZONE.replace(quoted(DKIM), quoted(dkim)), dkim)
+
+    def test_an_mx_at_a_priority_the_file_does_not_declare_is_refused(self):
+        self.refused(ZONE.replace("0 mx1.", "5 mx1."), "does not declare: MX @ mx1.forwardemail.net prio=5")
+
+    def test_the_free_plans_forwarding_txt_may_repeat(self):
+        zone = FREE_ZONE + f'{D}.  3600 IN TXT   "forward-email=bob:bob@example.net"\n'
+        apis = FakeApis(porkbun_new_domain(), fe_exists=True, plan="free", zone=zone)
+        code, out = self.run_script(apis, "--receive", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([t for t in apis.find("TXT") if t.startswith("forward-email=")],
+                         ["forward-email=alice@example.net", "forward-email=bob:bob@example.net"])
 
     def test_an_mx_or_cname_outside_forward_email_is_refused(self):
         for own, evil in (("0 mx1.forwardemail.net.", "0 mx.evil.net."),
@@ -1108,6 +1151,42 @@ class Perimeter(ForwardEmail):
                 zone = ZONE.replace(own, bad, 1)
                 line = next(x for x in zone.splitlines() if bad in x).strip()
                 self.refused(zone, f"cannot read zone_file line: {line}")
+
+
+class RecordFiles(ForwardEmail):
+    """qux-dns/records/<owner>.toml: one file per DNS provider and mail service, and gantry's own."""
+
+    def test_every_service_and_provider_has_its_file_and_there_is_no_other(self):
+        mc = sys.modules["mail_configure"]
+        self.assertEqual(sorted(p.name for p in dr.RECORDS.iterdir()),
+                         sorted(f"{owner}.toml" for owner in (*mc.SERVICES, *mc.PROVIDERS, "gantry")))
+
+    def test_every_row_a_service_declares_is_a_valid_record(self):
+        for service in sys.modules["mail_configure"].SERVICES:
+            for row in md.published(service, D):
+                with self.subTest(service=service, row=row):
+                    filled = row.record._replace(sub=row.record.sub.replace("<issued>", "x"),
+                                                 content=row.record.content.replace("<issued>", "x"))
+                    self.assertEqual(dr.valid(filled, D), "")
+                    self.assertTrue(row.uses and set(row.uses) <= {"send", "receive"})
+
+    def test_a_file_that_is_missing_or_not_toml_is_refused_and_named(self):
+        saved = dr.RECORDS
+        self.addCleanup(dr.declared.cache_clear)
+        self.addCleanup(setattr, dr, "RECORDS", saved)
+        dr.RECORDS = self.home
+        for text in (None, "records = ["):
+            with self.subTest(text=text):
+                dr.declared.cache_clear()
+                if text:
+                    (self.home / "porkbun.toml").write_text(text)
+                apis = FakeApis(porkbun_new_domain(), fe_exists=True)
+                for service in ("fastmail", "forwardemail"):
+                    self.service = service
+                    code, out = self.run_script(apis, "--send", "--apply")
+                    self.assertEqual(code, 2, out)
+                    self.assertIn(f"cannot read {self.home}", out)
+                self.assertEqual(apis.writes, [])
 
 
 class NoRedirect(unittest.TestCase):

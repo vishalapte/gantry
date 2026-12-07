@@ -2,23 +2,36 @@
 the --force rule, and the sort every configure run makes of a zone against what a service wants.
 What does not break is left alone; what clearly differs from what the service publishes, or from
 the canon, is fixed; what is missing is created. Its one home; mail_configure.py, the service
-modules and qux-aws-ses's ses_identity.py import it.
+modules and qux-aws-ses's ses_identity.py import it. The canon and each service's records are
+data, in qux-dns/records/.
 """
 
 import sys
+from collections import namedtuple
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "qux-dns"))
 import dns_records as dr  # noqa: E402
 
-# gantry's canon DMARC record for a domain: what any DMARC may be brought to without --force,
-# and the only DMARC a write may hold without it (held). Its reports reach the dmarc@ mailbox.
-DMARC_CANON = "v=DMARC1; p=reject; pct=100; rua=mailto:dmarc@{domain}"
+# One row of a service's records file: `uses` holds "send", "receive" or both; `repeats` is True
+# when the row declares any number of records, else it declares one.
+Row = namedtuple("Row", "uses record repeats")
 
 
 def dmarc_canon(domain):
-    """The canon DMARC record for `domain` (DMARC_CANON)."""
-    return DMARC_CANON.format(domain=domain)
+    """gantry's canon DMARC record for `domain` (qux-dns/records/gantry.toml): what any DMARC may
+    be brought to without --force, and the only DMARC a write may hold without it (held)."""
+    return dr.declared("gantry")["dmarc"].replace("{domain}", domain)
+
+
+def published(service, domain):
+    """The Rows of qux-dns/records/<service>.toml for `domain`, in the file's order, {domain} and
+    {dmarc} filled in. A part the service issues per domain is left as the file writes it."""
+    own = dr.declared(service)
+    return [Row(row["for"], dr.Record("" if row["name"] == "@" else row["name"], row["type"],
+                                      row["value"].replace("{dmarc}", dmarc_canon(domain)).replace("{domain}", domain),
+                                      row.get("prio", 0), own.get("ttl", 3600)), row.get("repeats", False))
+            for row in own["records"]]
 
 
 def dmarc_tags(content):
@@ -46,7 +59,7 @@ def forced(request, mx_hosts, have, domain, placeholder=dr.no_placeholder):
 
     An update or delete of an apex MX that is not the provider's placeholder (`placeholder`) and
     whose host is not among `mx_hosts` (the hosts the requests want there) moves another mail
-    host's mail. A DMARC record written that is not the canon (DMARC_CANON for `domain`), and any
+    host's mail. A DMARC record written that is not the canon (dmarc_canon), and any
     DMARC record deleted, change what receivers enforce. A create of a record the zone `have`
     already holds writes nothing. Writing the canon over any DMARC, creates, SPF appends and
     every other edit never need it.

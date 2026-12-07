@@ -26,14 +26,6 @@ PORKBUN_ACCOUNTS = Path.home() / ".config" / "porkbun" / "credentials.d"
 PORKBUN_KEYS = ("PORKBUN_API_KEY", "PORKBUN_SECRET_API_KEY")
 ACCOUNT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
-# Porkbun's placeholders, not the owner's records, deleted wherever a skill writes: the owner wants
-# nothing parked or forwarded to Porkbun (2026-11-01). A new domain gets an apex ALIAS and a
-# wildcard CNAME to the parking page, and Porkbun's email forwarding adds MX to its forwarders and
-# an SPF record that names only Porkbun's servers. NS records never are placeholders.
-PORKBUN_PARKING = {"pixie.porkbun.com", "uixie.porkbun.com"}
-PORKBUN_FORWARDING = {"fwd1.porkbun.com", "fwd2.porkbun.com"}
-PORKBUN_SPF = "include:_spf.porkbun.com"  # Porkbun's forwarders, in an SPF record
-
 TTL = 600  # Porkbun's usual minimum: a create's ttl when the request gives none
 
 # The POSTs that change a zone. Each carries a fresh Idempotency-Key, reused only by its own
@@ -289,16 +281,18 @@ def zone_of(account, name, label=None, flag="--account"):
 
 
 def placeholder(record):
-    """Why `record` is one of Porkbun's placeholders (PORKBUN_PARKING), or "" when it is not."""
+    """Why `record` is one of Porkbun's placeholders (qux-dns/records/porkbun.toml), or ""
+    when it is not."""
+    own = dr.declared("porkbun")
     content = record.content.rstrip(".").lower()
     if record.type == "NS":
         return ""
-    if content in PORKBUN_PARKING:
+    if content in own["parking"]:
         return "Porkbun parking placeholder"
-    if record.type == "MX" and content in PORKBUN_FORWARDING:
+    if record.type == "MX" and content in own["forwarding"]:
         return "Porkbun forwarding placeholder"
     terms = [t.lower() for t in content.split()[1:] if dr.spf_all([t]) is None]
-    if record.type == "TXT" and dr.is_spf(content) and terms == [PORKBUN_SPF]:
+    if record.type == "TXT" and dr.is_spf(content) and terms == [own["spf"]]:
         return "Porkbun forwarding placeholder"
     return ""
 

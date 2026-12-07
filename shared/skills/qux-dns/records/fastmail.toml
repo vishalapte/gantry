@@ -1,0 +1,15 @@
+# The records Fastmail asks a domain to publish, as its "Manual DNS configuration" page lists them:
+# https://www.fastmail.help/hc/en-us/articles/360060591153. Read by qux-mail/mail_fastmail.py.
+#
+# for: what the record serves, "send", "receive" or both. name: "@" is the domain itself.
+# {domain} is the domain. prio: an MX's priority. ttl: every record's, in seconds.
+
+ttl = 3600
+records = [
+  { for = ["send"],    type = "CNAME", name = "fm1._domainkey", value = "fm1.{domain}.dkim.fmhosted.com" },
+  { for = ["send"],    type = "CNAME", name = "fm2._domainkey", value = "fm2.{domain}.dkim.fmhosted.com" },
+  { for = ["send"],    type = "CNAME", name = "fm3._domainkey", value = "fm3.{domain}.dkim.fmhosted.com" },
+  { for = ["send"],    type = "TXT",   name = "@", value = "v=spf1 include:spf.messagingengine.com ?all" },
+  { for = ["receive"], type = "MX",    name = "@", value = "in1-smtp.messagingengine.com", prio = 10 },
+  { for = ["receive"], type = "MX",    name = "@", value = "in2-smtp.messagingengine.com", prio = 20 },
+]

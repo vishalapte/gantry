@@ -1,0 +1,9 @@
+# Porkbun's placeholders, not the owner's records: the owner wants nothing parked or forwarded to
+# Porkbun (2026-11-01). Read by qux-porkbun/porkbun_client.py. NS records never are placeholders.
+
+# Its parking page: a new domain gets an apex ALIAS and a wildcard CNAME to it.
+parking = ["pixie.porkbun.com", "uixie.porkbun.com"]
+
+# Its email forwarding: the MX it adds, and the SPF record that names only its servers.
+forwarding = ["fwd1.porkbun.com", "fwd2.porkbun.com"]
+spf = "include:_spf.porkbun.com"
