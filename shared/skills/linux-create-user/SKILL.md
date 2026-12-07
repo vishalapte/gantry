@@ -73,15 +73,17 @@ Defaults the script picks, and prints under "Defaults" in the dry run:
 6. After you show the tables, ask the owner with AskUserQuestion: "Apply" or "Do not apply".
 7. IF the owner wants a default changed, THEN rerun the dry run with that value given, and ask again.
 8. Ask in the same turn as the dry run. Do not wait for the owner to type a request.
-9. IF the owner chooses "Apply", THEN run the same command with `--apply`.
+9. IF the owner chooses "Apply", THEN run the command the dry run's last line names: `--apply`, plus `--uid N` when it says so.
 10. IF the owner chooses anything else, THEN stop and write nothing.
 11. After `--apply`, paste the final output and the exit code.
 12. IF the output ends with a deploy key, THEN show the owner the public key and the clone line.
 13. IF the exit code is 2, THEN report the refusal message; do not work around it.
 
 **Why:** `--apply` changes accounts and sudo rights on a shared host, and invoking the skill
-does not approve rows the owner has not seen. An account is never renumbered: files owned by
-the old uid would be orphaned and the services running as it would break.
+does not approve rows the owner has not seen. The next free uid can change between the dry run
+and `--apply`, so `--apply` on a new account without `--uid` is refused (exit 2): the account
+gets the uid the owner saw, or a `CONFLICT` naming who took it. An account is never
+renumbered: files owned by the old uid would be orphaned and the services running as it would break.
 
 Rows: `ok` already so, `CREATE` makes it, `ADD` adds a group membership or keys, `EDIT`
 replaces the sudoers file (the note shows the old line), `CONFLICT` cannot be applied. Exit 0

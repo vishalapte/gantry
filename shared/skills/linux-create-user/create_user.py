@@ -36,7 +36,8 @@ Options
                    the account has no password (checked with visudo -cf before it is installed)
   --deploy-key K   service: ~/.ssh/id_ed25519_K and an ssh config alias `Host K.github.com`,
                    so `git clone git@K.github.com:<org>/<repo>.git` uses that key
-  --apply          make the changes, then read the host again and verify
+  --apply          make the changes, then read the host again and verify; a new account needs
+                   --uid, the uid the dry run showed, so it never gets one the owner did not see
 
 Host keys
   When ssh has no key stored under <host>'s name, the script reads the key <host> presents
@@ -55,8 +56,9 @@ Rows printed
 Exit
   0  done, or already so
   1  changes pending (dry run), a conflict, or the check after --apply failed
-  2  refused: a bad argument, an unknown host key, ssh or sudo failed, the GitHub keys
-     could not be read, or the account cannot read a file in its own ~/.ssh
+  2  refused: a bad argument (--apply on a new account without --uid), an unknown host key,
+     ssh or sudo failed, the GitHub keys could not be read, or the account cannot read a file
+     in its own ~/.ssh
 """
 
 import argparse
@@ -79,6 +81,9 @@ DEPLOY_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}")
 GITHUB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
 KEY_TYPE = re.compile(r"(ssh-|ecdsa-|sk-)")
 SUDOERS = "/etc/sudoers.d/90-{}"
+# A line of `sudo -l -U <name>` that grants NOPASSWD: ALL as root: the run-as list is (ALL),
+# (ALL : <group>) or (root), never (postgres). An ERE for the probe's grep, and a Python regex.
+SUDO_ROOT_NOPASSWD = r"^ *\((ALL|root)( *:[^)]*)?\) *NOPASSWD: *ALL *$"
 
 # One line of the plan. Actions: ok, CREATE, ADD, EDIT, CONFLICT.
 Row = namedtuple("Row", "action item detail")
@@ -194,8 +199,10 @@ def probe_script(name, deploy_key):
         'getent passwd | sed "s/^/passwd=/"',
         'getent group | sed "s/^/grp=/"',
         'f="/etc/sudoers.d/90-$name"; if [ -f "$f" ]; then sed "s/^/sudoers=/" "$f"; fi',
-        # A grant from any file (90-cloud-init-users, say) counts, as `sudo -l -U` reports it.
-        'if getent passwd "$name" >/dev/null && sudo -l -U "$name" 2>/dev/null | grep -qE "NOPASSWD: *ALL *$"; then',
+        # A grant from any file (90-cloud-init-users, say) counts, as `sudo -l -U` reports it, but
+        # only to root (SUDO_ROOT_NOPASSWD).
+        'if getent passwd "$name" >/dev/null && sudo -l -U "$name" 2>/dev/null'
+        f" | grep -qE {q(SUDO_ROOT_NOPASSWD)}; then",
         "  echo sudo_nopasswd=yes",
         "fi",
         'home=$(getent passwd "$name" | cut -d: -f6)',
@@ -346,10 +353,13 @@ def plan(args, state, keys):
 
     if args.deploy_key:
         key = f"id_ed25519_{args.deploy_key}"
-        if state["deploy_public"]:
+        private, public = state.get("deploy_private"), state["deploy_public"]
+        if private and public:
             rows.append(Row("ok", "deploy key", f"~{name}/.ssh/{key}"))
-        elif state.get("deploy_private"):
+        elif private:
             rows.append(Row("CONFLICT", "deploy key", f"~{name}/.ssh/{key} exists without its .pub"))
+        elif public:
+            rows.append(Row("CONFLICT", "deploy key", f"~{name}/.ssh/{key}.pub exists without its private key"))
         else:
             rows.append(Row("CREATE", "deploy key", f"~{name}/.ssh/{key} (ed25519, no passphrase)"))
         alias = f"Host {args.deploy_key}.github.com"
@@ -471,6 +481,12 @@ def pick_defaults(args, state):
             picked.append(("uid", args.uid, f"{args.name} already exists at it"))
         else:
             args.uid, why = next_uid(state, is_person(args))
+            if args.apply:
+                # The next free uid can change between the dry run and --apply; the account gets
+                # the uid the owner saw, or a CONFLICT naming who took it, never another one.
+                instead = " in place of --service" if args.service else ""
+                raise Refusal(f"--apply on a new account needs --uid{instead}: give the uid the dry run "
+                              f"showed; the next free uid now is {args.uid}")
             picked.append(("uid", args.uid, why))
         if not kind_given:
             picked.append(("kind", "person" if is_person(args) else "service", "no --service or --deploy-key"))
@@ -495,6 +511,7 @@ def run(args):
     login = args.login or conf.get("user")
     probe = probe_script(args.name, args.deploy_key)
     state = parse(ssh(args.host, login, probe, alias))
+    uid_given = args.uid is not None
     picked = pick_defaults(args, state)
     if not args.login:
         why = ("your local username; no User for this host in your ssh config" if login == getpass.getuser()
@@ -517,7 +534,8 @@ def run(args):
     if conflicts:
         print("\nNothing written: resolve the CONFLICT rows first.")
     elif changes and not args.apply:
-        print("\nDry run: nothing written. Run again with --apply to make these changes.")
+        again = "--apply" if uid_given else f"--uid {args.uid} --apply" + (" (in place of --service)" if args.service else "")
+        print(f"\nDry run: nothing written. Run again with {again} to make these changes.")
     elif changes:
         ssh(args.host, login, apply_script(args, rows, keys, state), alias)
         state = parse(ssh(args.host, login, probe, alias))
@@ -525,9 +543,10 @@ def run(args):
         left = [r for r in rows if r.action != "ok"]
         print(f"\nAfter apply: {len(left)} rows not ok")
         show(left)
-    for public in state["deploy_public"]:
-        print(f"\nDeploy key: add this as a read-only deploy key on the GitHub repo, then clone with\n"
-              f"git clone git@{args.deploy_key}.github.com:<org>/<repo>.git\n{public}")
+    if state.get("deploy_private"):  # a .pub without its private key is no key to hand GitHub
+        for public in state["deploy_public"]:
+            print(f"\nDeploy key: add this as a read-only deploy key on the GitHub repo, then clone with\n"
+                  f"git clone git@{args.deploy_key}.github.com:<org>/<repo>.git\n{public}")
     return 1 if any(r.action != "ok" for r in rows) else 0
 
 

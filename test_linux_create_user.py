@@ -45,7 +45,7 @@ getent() {
 hostname() { echo host; }
 sudo() {
   case "$1" in
-    -l) case " $FAKE_NOPASSWD " in *" $3 "*) echo "    (ALL) NOPASSWD: ALL" ;; esac ;;
+    -l) while IFS= read -r line; do case "$line" in "$3|"*) echo "${line#*|}" ;; esac; done <<< "$FAKE_SUDO_L" ;;
     -u) local AS="$2"; shift 2; "$@" ;;
     *) echo "fake host: sudo $*" >&2; exit 98 ;;
   esac
@@ -155,7 +155,6 @@ class FakeHost:
     def probe(self, host, script):
         """Run the probe under bash as the real ssh() would see it: stdout back, or a refusal."""
         assert "[[" not in script and not re.search(r"<\s*\"?[$/]", script), "the fake cannot model this read"
-        grants = "".join(text for path, text in self.files.items() if path.startswith("/etc/sudoers"))
         with tempfile.TemporaryDirectory() as tmp:
             state, log = Path(tmp) / "state.json", Path(tmp) / "accesses"
             homes = {user: home for user, (_, _, home, _) in self.passwd.items()}
@@ -165,8 +164,7 @@ class FakeHost:
                                              for user, (u, g, home, shell) in self.passwd.items()),
                        FAKE_GROUP="\n".join(f"{group}:x:{gid}:{','.join(members)}"
                                             for group, (gid, members) in self.groups.items()),
-                       FAKE_NOPASSWD=" ".join(user for user in self.passwd
-                                              if re.search(rf"^{re.escape(user)} .*NOPASSWD: *ALL *$", grants, re.M)))
+                       FAKE_SUDO_L="\n".join(f"{user}|{line}" for user in self.passwd for line in self.sudo_l(user)))
             done = subprocess.run(["bash", "-s"], input=FAKE_SHELL + script, capture_output=True, text=True, env=env)
             if log.exists():
                 self.accesses += [tuple(line.split(" ", 2)) for line in log.read_text().splitlines()]
@@ -174,6 +172,19 @@ class FakeHost:
         if done.returncode != 0:  # as cu.ssh() reports a remote failure
             raise cu.Refusal(f"on {host}, exit {done.returncode}: {(done.stderr or done.stdout).strip()}")
         return done.stdout
+
+    def sudo_l(self, name):
+        """What `sudo -l -U name` lists for the sudoers lines naming `name`, from every file:
+        `name ALL=(postgres) NOPASSWD:ALL` is listed as `    (postgres) NOPASSWD: ALL`, and a
+        line with no run-as list as `(root)`. The probe's grep is then applied to these lines."""
+        listed = []
+        for path, text in self.files.items():
+            if path.startswith("/etc/sudoers"):
+                for line in text.splitlines():
+                    m = re.match(rf"{re.escape(name)} +\S+ *= *(\([^)]*\))? *(.*)$", line)
+                    if m:
+                        listed.append(f"    {m.group(1) or '(root)'} {re.sub(r'NOPASSWD: *', 'NOPASSWD: ', m.group(2))}")
+        return listed
 
     def lines(self, path):
         return self.files[path].splitlines() if path in self.files else []
@@ -235,6 +246,15 @@ class Case(unittest.TestCase):
         finally:
             sys.argv = saved
         return exit_.exception.code, out.getvalue()
+
+    def apply_as_shown(self, *argv):
+        """The skill's flow: a dry run, then the command its last line names (--uid N --apply)."""
+        _, dry = self.run_script(*argv)
+        again = re.search(r"Run again with (--uid (\d+) )?--apply", dry)
+        self.assertTrue(again, dry)
+        uid = ["--uid", again.group(2)] if again.group(2) else []
+        code, out = self.run_script(*[a for a in argv if not (uid and a == "--service")], *uid, "--apply")
+        return code, dry + out
 
 
 class Person(Case):
@@ -299,6 +319,15 @@ class Person(Case):
         self.assertIn("ok       sudoers          NOPASSWD: ALL already granted elsewhere", out)
         self.assertNotIn("/etc/sudoers.d/90-alice", self.host.files)
 
+    def test_nopasswd_to_another_account_is_not_a_grant(self):
+        self.run_script(HOST, "alice", "--uid", "1001", "--apply")
+        self.host.groups["sudo"][1].append("alice")
+        self.host.files["/etc/sudoers.d/90-cloud-init-users"] = "alice ALL=(postgres) NOPASSWD: ALL\n"
+        code, out = self.run_script(HOST, "alice", "--uid", "1001", "--sudo")
+        self.assertEqual(code, 1, out)
+        self.assertIn("CREATE   sudoers          /etc/sudoers.d/90-alice", out)
+        self.assertNotIn("already granted", out)
+
     def test_a_host_without_a_sudo_group_is_a_conflict(self):
         del self.host.groups["sudo"]
         code, out = self.run_script(*self.ARGS, "--apply")
@@ -315,7 +344,7 @@ class HomeWrites(Case):
         for name, args, wrote in (("alice", ["--github", "alice"], "authorized_keys"),
                                   ("svc", ["--deploy-key", "app"], "config")):
             with self.subTest(name=name):
-                code, out = self.run_script(HOST, name, *args, "--apply")
+                code, out = self.apply_as_shown(HOST, name, *args)
                 self.assertEqual(code, 0, out)
                 script = self.host.applied[-1]
                 self.assertNotIn("chown", script)
@@ -412,6 +441,41 @@ class Service(Case):
         self.assertIn("exists without its .pub", out)
         self.assertEqual(len(self.host.applied), 1)
 
+    def test_a_public_key_without_its_private_half_is_a_conflict(self):
+        self.run_script(HOST, "svc", "--uid", "703", "--apply")
+        self.host.files["/var/lib/svc/.ssh/id_ed25519_app.pub"] = "ssh-ed25519 AAAAC3NzaHalf app@host\n"
+        code, out = self.run_script(HOST, "svc", "--uid", "703", "--deploy-key", "app", "--apply")
+        self.assertEqual(code, 1, out)
+        self.assertIn("CONFLICT deploy key", out)
+        self.assertIn("id_ed25519_app.pub exists without its private key", out)
+        self.assertNotIn("add this as a read-only deploy key", out)
+        self.assertEqual(len(self.host.applied), 1)
+
+
+class SudoGrant(unittest.TestCase):
+    """The probe's own `sudo -l -U` check, run by bash with getent, hostname and sudo stubbed:
+    only a NOPASSWD grant of ALL to root counts as already granted."""
+
+    STUBS = "\n".join([
+        'getent() { if [ "$1" = passwd ]; then echo "alice:x:1001:1001::/nonexistent:/bin/bash"; fi; }',
+        "hostname() { echo host; }",
+        'sudo() { printf "%s\\n" "User alice may run the following commands on host:" "$LISTED"; }',
+    ])
+
+    def granted(self, listed):
+        done = subprocess.run(["bash", "-c", self.STUBS + "\n" + cu.probe_script("alice", None)],
+                              env={"PATH": "/usr/bin:/bin", "LISTED": listed}, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return "sudo_nopasswd=yes" in done.stdout.splitlines()
+
+    def test_only_nopasswd_all_as_root_counts(self):
+        for listed, want in (("    (ALL) NOPASSWD: ALL", True), ("    (ALL : ALL) NOPASSWD: ALL", True),
+                             ("    (ALL:ALL) NOPASSWD: ALL", True), ("    (root) NOPASSWD: ALL", True),
+                             ("    (postgres) NOPASSWD: ALL", False), ("    (ALL, !root) NOPASSWD: ALL", False),
+                             ("    (ALL : ALL) ALL", False), ("    (ALL) NOPASSWD: /usr/bin/systemctl", False)):
+            with self.subTest(listed=listed):
+                self.assertEqual(self.granted(listed), want)
+
 
 class Defaults(Case):
     def test_no_uid_picks_the_next_person_uid_and_says_so(self):
@@ -427,21 +491,36 @@ class Defaults(Case):
 
     def test_a_uid_whose_gid_is_taken_is_skipped(self):
         self.host.groups["docker"] = [1001, []]
-        code, out = self.run_script(HOST, "alice", "--apply")
+        code, out = self.apply_as_shown(HOST, "alice")
         self.assertEqual(code, 0, out)
         self.assertEqual(self.host.passwd["alice"][0], 1002)
+
+    def test_apply_keeps_the_uid_the_dry_run_showed(self):
+        code, out = self.run_script(HOST, "alice")
+        self.assertIn("Run again with --uid 1001 --apply", out)
+        self.host.passwd["bob"] = [1001, 1001, "/home/bob", "/bin/bash"]  # takes it before the apply
+        self.host.groups["bob"] = [1001, []]
+        code, out = self.run_script(HOST, "alice", "--apply")
+        self.assertEqual(code, 2, out)
+        self.assertIn("--apply on a new account needs --uid", out)
+        self.assertIn("the next free uid now is 1002", out)
+        code, out = self.run_script(HOST, "alice", "--uid", "1001", "--apply")
+        self.assertEqual(code, 1, out)
+        self.assertIn("uid 1001 belongs to bob", out)
+        self.assertNotIn("alice", self.host.passwd)
+        self.assertEqual(self.host.applied, [])
 
     def test_a_person_without_github_is_told_no_key_can_log_in(self):
         code, out = self.run_script(HOST, "alice")
         self.assertIn("ssh keys    none     no --github, so no SSH key can log in as this user", out)
 
     def test_service_without_uid_starts_at_700_then_follows_the_highest(self):
-        code, out = self.run_script(HOST, "deploy", "--service", "--apply")
+        code, out = self.apply_as_shown(HOST, "deploy", "--service")
         self.assertEqual(code, 0, out)
         self.assertEqual(self.host.passwd["deploy"][0], 700)
         self.assertIn("first in 700..999; none in use", out)
         self.assertIn("deploy key  none", out)
-        code, out = self.run_script(HOST, "worker", "--deploy-key", "app", "--apply")
+        code, out = self.apply_as_shown(HOST, "worker", "--deploy-key", "app")
         self.assertEqual(code, 0, out)
         self.assertEqual(self.host.passwd["worker"][0], 701)
         self.assertNotIn("kind ", out)  # --deploy-key made it a service; nothing defaulted
@@ -452,11 +531,11 @@ class Defaults(Case):
             self.host.passwd[name] = [uid, uid, "/nonexistent", "/usr/sbin/nologin"]
             self.host.groups[name] = [uid, []]
         self.host.groups["systemd-journal"] = [999, []]
-        code, out = self.run_script(HOST, "deploy", "--service", "--apply")
+        code, out = self.apply_as_shown(HOST, "deploy", "--service")
         self.assertEqual(code, 0, out)
         self.assertEqual(self.host.passwd["deploy"][0], 700)
         self.assertIn("first in 700..999; none in use; 997..999 are the system's", out)
-        code, out = self.run_script(HOST, "worker", "--service", "--apply")
+        code, out = self.apply_as_shown(HOST, "worker", "--service")
         self.assertEqual(code, 0, out)
         self.assertEqual(self.host.passwd["worker"][0], 701)
         self.assertIn("next free in 700..999; highest in use 700; 997..999 are the system's", out)
