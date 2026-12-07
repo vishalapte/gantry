@@ -4,9 +4,8 @@ part matches an `allow` rule and no part matches a `deny` or `ask` rule.
 
 Claude Code prompts for a compound command even when each part is allowed on its own; this
 hook answers that prompt. When it is not sure, it prints nothing and Claude Code decides as it
-would without the hook: prompt, block, or allow. README.md, "Auto-approving compound
-commands", lists what should pass and what should not, and test_compound_allow.py holds each
-example.
+would without the hook: prompt, block, or allow. README.md, "Compound commands", states the
+rule, and test_compound_allow.py holds the examples of what should pass and what should not.
 
 Rules come from ~/.claude/settings.json and the project's .claude/settings.json and
 .claude/settings.local.json. The matching is gantry's one matcher, ~/.gantry/hooks/permissions.py;

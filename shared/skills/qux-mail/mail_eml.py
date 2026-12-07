@@ -99,7 +99,8 @@ def msg_date(msg):
 
     The epoch is the instant. The day is the sender's calendar day, read in the Date's own
     offset (UTC for "-0000"), not this machine's local day and not the UTC day: a Date of
-    23:00 +0900 keeps its own day. search buckets by the local day of the epoch instead.
+    23:00 +0900 keeps its own day. search compares the IST day of the epoch instead
+    (mail_search.IST).
     """
     try:
         dt = parse_mail_date(msg.get("Date", ""))
