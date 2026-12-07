@@ -92,7 +92,9 @@ that needs one that is not given refuses and names both.
   --identity FILE   ENINE_MAIL_IDENTITY  the owner-address file, {"owner_addresses": [...]}, to
                                          tell sent mail from received when filing
   --senders FILE    ENINE_MAIL_SENDERS   the sender config (TOML): per domain the SES profile,
-                                         region, Bcc, Reply-To, name; no flag overrides one
+                                         region, Bcc, Reply-To, name; --bcc adds to its Bcc,
+                                         --reply-to replaces its Reply-To, no flag overrides
+                                         the rest
   --drafts DIR      ENINE_MAIL_DRAFTS    the drafts folder: N.eml and N.json
   --sent FILE       ENINE_MAIL_SENT      the sent log, one JSON line per message sent
 

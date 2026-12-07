@@ -214,10 +214,14 @@ same skill with the verb fixed; all follow `skills/qux-porkbun/PROCEDURE.md`.
   a record without one gets `-all`. `create` of a DMARC record where another exists is a
   `CONFLICT` that `update --match v=DMARC1` replaces.
 - **A CNAME stands alone at its name** (RFC 1034), and an `ALIAS` below the apex counts as one.
-- **Porkbun's placeholders are removed**: records pointing at its parking page
-  (`pixie.porkbun.com`, `uixie.porkbun.com`), MX to its email forwarders (`fwd1`,
-  `fwd2.porkbun.com`) and an SPF record naming only `include:_spf.porkbun.com`. NS records are
-  never touched.
+- **Porkbun's placeholders are left alone by `create`, `update` and `delete`**: records
+  pointing at its parking page (`pixie.porkbun.com`, `uixie.porkbun.com`), MX to its email
+  forwarders (`fwd1`, `fwd2.porkbun.com`) and an SPF record naming only
+  `include:_spf.porkbun.com`. The one exception: `create` of an SPF record replaces that SPF
+  record, and drops `include:_spf.porkbun.com` from any SPF record it merges into. `capture`
+  and `/qux-porkbun-eninesites` delete them. `/qux-mail-configure` deletes them only at the names
+  it writes, and edits the forwarding MX in place, with `--receive`. NS records are never
+  placeholders.
 - **A refused write stops only its own name**, printed as `FAILED` with Porkbun's code, hint,
   the records in the way and the request id. Writes run name by name, deletes first.
 - **Safe retries.** Every write carries an `Idempotency-Key`, and a write or read that meets a
@@ -385,7 +389,7 @@ through SES. It is standard-library Python only.
 | Verb | Does | Writes |
 |---|---|---|
 | `search` | finds stored mail by `--from --to --cc --bcc --subject --after --before`, or a Gmail-style `--query`, newest first | nothing |
-| `resolve <message-id>` | prints the stored `.eml` for a Message-ID | nothing |
+| `resolve <message-id>` | prints the path of the stored `.eml` for a Message-ID | nothing |
 | `ingest <file.eml>...` | moves a `.eml` into the store byte for byte (`--copy` keeps the source); `exists` when it is already stored under any name | with `--apply` |
 | `pin <message-id>...` | locks each stored `.eml` with the macOS immutable flag; `--check` reports unlocked ones, `--unpin` unlocks | with `--apply` |
 | `draft` | builds draft N, the exact bytes SES will send, and shows it; with no arguments, lists drafts and sent mail; `/qux-mail-draft` writes one, subject and body included | a draft only |
@@ -560,6 +564,7 @@ user:
 | `test_forwardemail` | `forwardemail.py`, against a fake Forward Email |
 | `test_aws_ses` | `ses_identity.py`, against a fake SES |
 | `test_mail`, `test_mail_search`, `test_mail_send` | the mail verbs, in a temporary store, with the `aws` call replaced |
+| `test_mail_dmarc` | the `dmarc` verb: finding DMARC reports, reading them, ranking threats, holes and statistics |
 | `test_linux_create_user`, `test_display_sizing` | the host and desktop scripts |
 
 No test reads your mail, configuration or credentials, or sends anything. Every address in

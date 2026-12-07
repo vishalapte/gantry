@@ -309,8 +309,9 @@ def main(argv):
             print("install: Codex runs a new or changed hook only after you trust it: open "
                   "codex and run /hooks once")
         if not (HOME / ".claude" / "orgs.json").is_file():
-            print(f"install: {HOME / '.claude' / 'orgs.json'} is missing, so every push an "
-                  "agent runs will be refused; copy orgs.example.json there and list your owners",
+            print(f"install: {HOME / '.claude' / 'orgs.json'} is missing. Every agent push is "
+                  "refused anyway; the org check in shared/git-hooks/pre-push reads this file "
+                  "once that block is lifted. Copy orgs.example.json there and list your owners",
                   file=sys.stderr)
     return run_installs(dry_run)
 

@@ -10,7 +10,8 @@ appends one line to the sent log and removes both files, and on an SES refusal i
 draft to `draft`.
 
 Every per-domain value (SES profile, region, Bcc, Reply-To, name, deprecated) comes from the
-sender config and nothing else; no flag overrides one. The Bcc goes only in the SES
+sender config. Two flags change one: `bcc` adds addresses to the config's Bcc, and `reply_to`
+replaces its Reply-To; no flag overrides the rest. The Bcc goes only in the SES
 destinations, never in a header. No Message-ID is set: SES assigns
 <ses_id@email.amazonses.com>, which the harvested Bcc copy also carries, so the mail store
 files that one copy under the key the sent log records. Nothing here writes to the mail store.

@@ -133,8 +133,8 @@ deleted until it is unpinned. Invoking the skill does not approve rows the owner
 7. Run `mail.py draft` with the message args, and show the owner the whole draft it prints.
 
 **Why:** the draft is the exact bytes SES will get, so the owner reviews what will go, not a
-summary. The SES profile, region, Bcc, Reply-To and sender name come only from the sender
-config; no flag overrides one.
+summary. The SES profile, region and sender name come only from the sender config, and no flag
+overrides them. `--bcc` adds a Bcc to the config's, and `--reply-to` replaces its Reply-To.
 
 ## Send
 
