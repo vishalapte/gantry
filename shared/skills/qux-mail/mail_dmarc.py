@@ -27,11 +27,11 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from email import policy
 from email.parser import BytesParser, HeaderParser
-from email.utils import getaddresses, parsedate_to_datetime
+from email.utils import getaddresses
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from mail_eml import decode_hdr, header_values, read_head
+from mail_eml import decode_hdr, header_values, parse_mail_date, read_head
 from mail_search import _accounts, _walk, parse_day
 from mail_store import Refusal
 
@@ -261,7 +261,7 @@ def _day(msg, arrival: str = "") -> str:
     """The UTC day of a failure report's Arrival-Date, else of the message's Date; "" for neither."""
     for raw in (arrival, msg.get("Date", "")):
         try:
-            when = parsedate_to_datetime(str(raw))
+            when = parse_mail_date(raw)
             if when is not None:
                 return when.astimezone(timezone.utc).date().isoformat()
         except (TypeError, ValueError, IndexError):

@@ -12,7 +12,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from unittest import mock
 
-from test_mail import OWNER, MailCase, search_module, write_manifest
+from test_mail import OWNER, MailCase, local_zone, search_module, write_manifest
 
 And, Before, Contains, Not, OnOrAfter, Or = (search_module.And, search_module.Before, search_module.Contains,
                                              search_module.Not, search_module.OnOrAfter, search_module.Or)
@@ -179,6 +179,16 @@ class Dates(MailCase):
         self.assertEqual(subjects(before="2026/08/01"), [])
         self.assertEqual(subjects(query="after:2026/08/01 before:2026/08/02"), ["edge"])
         self.assertEqual(self.search(after="2026-08-01")["rows"][0]["date"], "2026-08-01T01:30:00+05:30")
+
+    def test_a_minus_0000_date_is_the_same_instant_as_plus_0000_on_any_machine(self):
+        """20:00 UTC on 1 June is 2 June in IST; "-0000" means UTC, so both messages land there."""
+        for name, zone in (("minus", "-0000"), ("plus", "+0000")):
+            write(self.tmp / "mail", name, sender="a@example.org", subject=name,
+                  when=f"Mon, 1 Jun 2026 20:00:00 {zone}", month="2026/06")
+        with local_zone("Asia/Kolkata"):
+            rows = self.search(after="2026-06-02")["rows"]
+        self.assertEqual(sorted(row["subject"] for row in rows), ["minus", "plus"])
+        self.assertEqual({row["date"] for row in rows}, {"2026-06-02T01:30:00+05:30"})
 
     def test_bad_dates_are_refused(self):
         for value in ("2026-13-01", "01/08/2026", "yesterday"):

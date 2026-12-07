@@ -31,7 +31,7 @@ from email.policy import default as default_policy
 from functools import lru_cache
 from pathlib import Path
 
-from mail_eml import LEGACY_ARCHIVE, UNMIGRATED, header_values, read_head, store_dirs
+from mail_eml import LEGACY_ARCHIVE, UNMIGRATED, header_values, parse_mail_date, read_head, store_dirs
 
 # Account partition when no delivery recipient can be read off the headers.
 UNKNOWN_ACCOUNT = "unknown"
@@ -98,10 +98,7 @@ def _parse_date(value):
     if not value:
         return None
     try:
-        parsed = email.utils.parsedate_to_datetime(str(value))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
+        return parse_mail_date(value).astimezone(timezone.utc)
     except (TypeError, ValueError, OverflowError):  # OverflowError: a year past 9999 in UTC
         return None
 

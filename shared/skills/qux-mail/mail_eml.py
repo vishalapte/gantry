@@ -7,6 +7,7 @@ the mail root.
 import html
 import json
 import re
+from datetime import timezone
 from email.header import decode_header, make_header
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -80,10 +81,28 @@ def decode_hdr(raw):
         return raw.strip()
 
 
+def parse_mail_date(value):
+    """A mail date header value as an aware datetime in its own offset; a "-0000" zone is UTC.
+
+    parsedate_to_datetime returns "-0000" (RFC 5322: UTC, sender's zone unknown) as a naive
+    datetime, which .timestamp() and .astimezone() would read as this machine's local time.
+    Raises what parsedate_to_datetime raises on an unreadable value; returns None where it does.
+    """
+    parsed = parsedate_to_datetime(str(value))
+    if parsed is not None and parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 def msg_date(msg):
-    """(sortable epoch, YYYY-MM-DD) for a message's Date, or None on failure."""
+    """(sortable epoch, YYYY-MM-DD) for a message's Date, or None on failure.
+
+    The epoch is the instant. The day is the sender's calendar day, read in the Date's own
+    offset (UTC for "-0000"), not this machine's local day and not the UTC day: a Date of
+    23:00 +0900 keeps its own day. search buckets by the local day of the epoch instead.
+    """
     try:
-        dt = parsedate_to_datetime(str(msg.get("Date", "")))
+        dt = parse_mail_date(msg.get("Date", ""))
         if dt is None:
             return None
         return dt.timestamp(), dt.date().isoformat()

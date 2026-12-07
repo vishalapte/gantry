@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 from unittest import mock
 
-from test_mail import MailCase, store
+from test_mail import MailCase, local_zone, store
 
 dmarc = sys.modules["mail_dmarc"]
 
@@ -310,6 +310,25 @@ class Ranking(DmarcCase):
         self.assertEqual(self.scan(domain=["other.example"])["stats"]["total"]["reports"], 1)
         self.assertEqual(self.scan(after="2026-02-01")["stats"]["total"]["reports"], 2)
         self.assertEqual(self.scan(before="2026-02-01")["stats"]["total"]["reports"], 1)
+
+
+class ReportDay(unittest.TestCase):
+    """_day is the UTC day; a "-0000" date is UTC (RFC 5322 3.3), not this machine's local time."""
+
+    MINUS = "Mon, 01 Jun 2026 02:00:00 -0000"
+
+    def test_a_minus_0000_date_and_arrival_date_are_read_as_utc(self):
+        msg = EmailMessage()
+        msg["Date"] = self.MINUS
+        with local_zone("Asia/Kolkata"):  # 02:00 read as IST would be 31 May in UTC
+            self.assertEqual(dmarc._day(msg), "2026-06-01")  # pylint: disable=protected-access
+            self.assertEqual(dmarc._day(EmailMessage(), self.MINUS), "2026-06-01")  # pylint: disable=protected-access
+
+    def test_an_unreadable_date_is_still_the_empty_day(self):
+        msg = EmailMessage()
+        msg["Date"] = "not a date"
+        self.assertEqual(dmarc._day(msg, "nor this"), "")  # pylint: disable=protected-access
+        self.assertEqual(dmarc._day(EmailMessage()), "")  # pylint: disable=protected-access
 
 
 class DmarcCommandLine(DmarcCase):

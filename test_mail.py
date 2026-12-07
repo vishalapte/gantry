@@ -17,6 +17,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from email.policy import default as default_policy
 from pathlib import Path
@@ -33,6 +34,23 @@ MODULES = (mail, store, search_module, send_module, sys.modules["mail_eml"], pat
 
 OWNER = "owner@example.com"
 MSGID = "test-0001@mail.example.com"
+
+
+@contextlib.contextmanager
+def local_zone(name):
+    """Run the block with this process's local time zone set to `name`, then restore it, so a
+    test of how a date is read does not depend on the zone of the machine running it."""
+    before = os.environ.get("TZ")
+    os.environ["TZ"] = name
+    time.tzset()
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = before
+        time.tzset()
 
 
 class MailCase(unittest.TestCase):
@@ -778,6 +796,35 @@ class GetBody(unittest.TestCase):
         for name in ("decode_hdr", "msg_date", "html_to_text", "_decode_part", "body_text", "account_dirs", "get_body"):
             self.assertTrue(callable(getattr(eml, name)), name)
         self.assertFalse(hasattr(eml, "body_parts"))
+
+
+class MailDates(unittest.TestCase):
+    """A "-0000" Date is UTC (RFC 5322 3.3), the same instant as "+0000", on any machine."""
+
+    MINUS = "Mon, 1 Jun 2026 20:00:00 -0000"
+    PLUS = "Mon, 1 Jun 2026 20:00:00 +0000"
+
+    def test_msg_date_reads_minus_0000_as_utc_not_local_time(self):
+        eml = sys.modules["mail_eml"]
+        with local_zone("Asia/Kolkata"):
+            minus = eml.msg_date(email.message_from_string(f"Date: {self.MINUS}\n\nb\n"))
+            plus = eml.msg_date(email.message_from_string(f"Date: {self.PLUS}\n\nb\n"))
+            stored = store._parse_date(self.MINUS)  # pylint: disable=protected-access
+        self.assertEqual(minus, plus)
+        self.assertEqual(minus[0], stored.timestamp())
+
+    def test_msg_date_day_is_the_senders_calendar_day(self):
+        """The day is the Date's own calendar day; the epoch is the instant. 23:00 +0900 on 1 June
+        is 14:00 UTC, which is 2 June in Auckland (+12); 02:00 +0900 on 2 June is 17:00 UTC on 1 June."""
+        eml = sys.modules["mail_eml"]
+        cases = (("Mon, 1 Jun 2026 23:00:00 +0900", "Mon, 1 Jun 2026 14:00:00 +0000", "2026-06-01"),
+                 ("Tue, 2 Jun 2026 02:00:00 +0900", "Mon, 1 Jun 2026 17:00:00 +0000", "2026-06-02"))
+        for when, utc, day in cases:
+            msg = email.message_from_string(f"Date: {when}\n\nb\n")
+            instant = store._parse_date(utc).timestamp()  # pylint: disable=protected-access
+            for zone in ("Pacific/Auckland", "Asia/Kolkata", "America/Los_Angeles"):
+                with self.subTest(when=when, zone=zone), local_zone(zone):
+                    self.assertEqual(eml.msg_date(msg), (instant, day))
 
 
 class CommandLine(MailCase):
