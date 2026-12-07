@@ -107,6 +107,16 @@ compound-command hook; `test_guard.py` holds what each rule must answer. It read
 written (a `$` or brace expansion, `$(...)`, a subshell, a file redirect) as unreadable: denied
 when a deny glob appears in its text, asked otherwise.
 
+A rule applies to the command a wrapper runs, not only to the wrapper: the matcher reads past
+`timeout`, `nice`, `nohup`, `stdbuf`, `time`, `command`, `builtin`, `exec`, `env`, `sudo`,
+`doas`, `xargs`, `NAME=value` assignments, reserved words (`!`, `{`, `if`, `then`, `do`), a
+path (`/usr/bin/git`), git's options before the subcommand (`--no-pager`, `--git-dir`), and
+into the text `sh -c` and `eval` run, through any number of them. A wrapped command runs
+without asking only when an allow rule names the wrapper and another names what it runs;
+`xargs` never does, since it adds words from its input. A wrapper whose options it cannot
+read, or one that runs its command another way (`ssh`, `caffeinate`, `watch` and the like),
+is read as unreadable.
+
 A glob's `*` matches any text, spaces included, so an `allow` glob covers every argument a
 command takes. The tools in `allow` run without asking only in their read-only form: `find`
 with `-delete`, `-exec`, `-ok`, `-fprint` or `-fls`, `pylint --init-hook`, and `--output` on
@@ -126,8 +136,9 @@ the repo's own hook, so pre-commit and the rest keep working.
 - `git commit` and `git -C <dir> commit` run without asking. `--amend`, and each shorter
   spelling of it git accepts (`--am`, `--ame`, `--amen`), asks. `-n` and `--no-verify` (with
   its shorter spellings) skip the hooks, so they are denied. A short-option cluster holding
-  `n`, such as `-qn`, is not caught: no glob can tell it from `--no-edit`, and the commit stays
-  local until you push.
+  `n`, such as `-qn` or `-an`, is denied too, unless the `n` is an option's value, as the
+  message is in `-qmn` and `-m -qn` (`permissions.skips_hooks`; no glob can tell `-qn` from
+  `--no-edit`).
 - An agent never pushes. `shared/permissions.json` denies `git push` in every spelling it can
   read (`git -C <dir> push`, `git -c <key>=<value> push`, `env git push`, `bash -c "git push"`),
   `git send-pack`, which pushes without the pre-push hook, and `gh repo sync`. The pre-push hook refuses every push the rules miss, such as a git alias
@@ -165,7 +176,8 @@ Claude Code asks before `a && b` or `a | b` even when each part is allowed.
 `claude/hooks/compound-command-allow.py` approves such a command when every part matches an
 `allow` rule and none matches an `ask` or `deny` rule; otherwise it stays silent and Claude
 Code decides as usual. It never approves a part it cannot see, such as `$(...)` or a `$`
-expansion. When
+expansion. It denies a command with a part such as `git commit -qn`, which the allow rule
+`git commit *` would otherwise run. When
 `~/.gantry/hooks/permissions.py` is missing it stays silent too.
 
 ### Plan mode

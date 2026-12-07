@@ -24,6 +24,8 @@ import unittest
 from fnmatch import fnmatchcase
 from pathlib import Path
 
+from test_guard import KEEPS_HOOKS, SKIPS_HOOKS
+
 ROOT = Path(__file__).resolve().parent
 HOOK = Path(os.environ.get("HOOK", ROOT / "claude" / "hooks" / "compound-command-allow.py"))
 MATCHER = ROOT / "shared" / "hooks"
@@ -137,7 +139,10 @@ class CompoundAllow(unittest.TestCase):
         for glob in STOP:
             command = sample(glob)
             with self.subTest(rule=glob, command=command):
-                self.assertIsNone(self.decide(f"{A} && {command}", vetoed))
+                # Not approved: silent, except a `git commit ... -n` sample, which skips the commit
+                # hooks and is denied.
+                skips = "commit" in glob and glob.endswith(" -n*")
+                self.assertEqual(self.decide(f"{A} && {command}", vetoed), "deny" if skips else None)
 
     def test_parser_approved(self):
         for command, why in PARSER_APPROVED:
@@ -147,6 +152,35 @@ class CompoundAllow(unittest.TestCase):
     def test_without_the_matcher_the_hook_says_nothing(self):
         self.assertIsNone(self.decide(f"{A} && {B}", matcher=False))
         self.assertEqual(self.decide(f"{A} && {B}"), "allow")
+
+    def test_an_allowed_wrapper_vouches_only_for_itself(self):
+        # With `timeout *` allowed, `timeout 5 x` is approved only when `x` is allowed too, and
+        # an ask or deny rule for `x` still stops it. xargs adds words from its input, so it is
+        # never approved.
+        wrapped = {**PERMISSIONS, "allow": PERMISSIONS.get("allow", []) + ["Bash(timeout *)",
+                                                                           "Bash(xargs *)"]}
+        self.assertEqual(self.decide(f"timeout 5 {A} && {B}", wrapped), "allow")
+        for command in [f"timeout 5 {NOT_ALLOWED}", f"xargs {A}"]:
+            with self.subTest(command=command):
+                self.assertIsNone(self.decide(f"{A} && {command}", wrapped))
+        for glob in STOP:
+            command = f"timeout 5 {sample(glob)}"
+            with self.subTest(command=command):
+                # As in test_every_ask_and_deny_rule: silent, except a hook-skipping commit.
+                skips = "commit" in glob and glob.endswith(" -n*")
+                self.assertEqual(self.decide(f"{A} && {command}", wrapped),
+                                 "deny" if skips else None)
+
+    def test_a_short_option_cluster_holding_n_is_denied(self):
+        # Claude Code's own rule `git commit *` allows these; only the hook's deny stops them.
+        allowed = {**PERMISSIONS, "allow": PERMISSIONS.get("allow", []) + ["Bash(git commit *)"]}
+        for command in SKIPS_HOOKS:
+            with self.subTest(command=command):
+                self.assertEqual(self.decide(command, allowed), "deny")
+                self.assertEqual(self.decide(f"{A} && {command}", allowed), "deny")
+        for command in KEEPS_HOOKS:
+            with self.subTest(command=command):
+                self.assertEqual(self.decide(command, allowed), "allow")
 
     def test_parser_left_to_claude_code(self):
         for command, why in PARSER_LEFT_TO_CLAUDE_CODE:

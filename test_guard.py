@@ -10,6 +10,7 @@ glob, ask for every ask glob, and allow for every allow glob no ask or deny glob
 import json
 import os
 import subprocess
+import sys
 import unittest
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -17,6 +18,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 GUARD = ROOT / "shared" / "hooks" / "guard.py"
 RULES = json.loads((ROOT / "shared" / "permissions.json").read_text())
+# `git commit` spellings that skip the hooks through a short-option cluster, and spellings
+# where the `n` is an option's value or no short option holds one. test_compound_allow reads both.
+SKIPS_HOOKS = ("git commit -qn -m x", "git commit -an -m x", "git -C . commit -nq -m x",
+               "git commit -q -n", "git commit -m x -qn",
+               # the same cluster behind a wrapper, an assignment or sh -c
+               "timeout 5 git commit -qn -m x", "FOO=1 git commit -qn -m x",
+               "env git commit -qn -m x", 'sh -c "git commit -qn -m x"')
+KEEPS_HOOKS = ("git commit -qm n", "git commit -qmn", "git commit -m -qn",
+               "git commit --message -qn", 'git commit -m "fix n"', "git commit --no-edit -m x",
+               "git commit -a -m x", "git commit -S -m x")
 
 
 def sample(glob):
@@ -113,6 +124,18 @@ class Guard(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(pi(command), "deny")
 
+    def test_a_short_option_cluster_holding_n_skips_the_hooks(self):
+        for command in SKIPS_HOOKS:
+            with self.subTest(command=command):
+                self.assertEqual(pi(command), "deny")
+                self.assertEqual(codex(command), "deny")
+                self.assertEqual(pi(f"ls && {command}"), "deny")
+        for command in KEEPS_HOOKS:
+            with self.subTest(command=command):
+                self.assertEqual(pi(command), "allow", "the n is a value, or no n is a short option")
+        out = run("--pi", {"command": "git commit -qn -m x"})
+        self.assertIn("`-qn` holds -n, which skips the hooks", json.loads(out.stdout)["reason"])
+
     def test_text_the_shell_expands_is_unreadable(self):
         # Read literally, these pass the rules; bash turns each into something else.
         for command in ("git commit {-n,-q} -m x", "git commit $'-\\x6e' -m x",
@@ -158,6 +181,85 @@ class Guard(unittest.TestCase):
         self.assertEqual(pi("ls > out.txt"), "ask")
         self.assertEqual(pi("echo $(git push --no-verify)"), "deny")
         self.assertEqual(codex("x=$(git commit -n -m y)"), "deny")
+
+    def assert_denied(self, *commands):
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(pi(command), "deny")
+                self.assertEqual(codex(command), "deny")
+
+    # A deny rule applies to the command a wrapper or prefix runs (permissions.unwrap).
+    def test_a_process_wrapper_does_not_hide_a_denied_command(self):
+        self.assert_denied("timeout 5 git commit -n -m x", "timeout -s KILL 5 gh pr merge 1",
+                           "nice git commit -n -m x", "nice -n 5 gh repo sync",
+                           "nohup gh pr merge 1", "stdbuf -oL git commit -n -m x",
+                           "time -p git commit -n -m x")
+
+    def test_a_builtin_that_runs_a_command_does_not_hide_it(self):
+        self.assert_denied("command git commit -n -m x", "builtin exec gh pr merge 1",
+                           "exec -a x git commit -n -m x")
+
+    def test_env_and_assignments_do_not_hide_a_denied_command(self):
+        self.assert_denied("env git commit -n -m x", "env -i -u B A=1 gh pr merge 1",
+                           "A=1 git commit -n -m x", "A=1 B=2 gh gist create x")
+
+    def test_a_privilege_wrapper_does_not_hide_a_denied_command(self):
+        self.assert_denied("sudo git commit -n -m x", "sudo -u root -E gh pr merge 1",
+                           "doas git commit -n -m x")
+
+    def test_xargs_does_not_hide_a_denied_command(self):
+        self.assert_denied("xargs git commit -n -m x", "xargs -0 -n 1 gh pr merge")
+        self.assertEqual(pi("xargs ls"), "ask", "xargs adds words no rule sees")
+
+    def test_shell_text_is_read_as_commands(self):
+        self.assert_denied("eval git commit -n -m x", "sh -c 'git commit -n -m x'",
+                           "bash -ec 'ls && git  commit -n -m x'", "bash -c 'gh pr merge 1'")
+
+    def test_reserved_words_do_not_hide_a_denied_command(self):
+        self.assert_denied("! git commit -n -m x", "{ gh pr merge 1; }",
+                           "if true; then git commit -n -m x; fi",
+                           "while false; do gh repo sync; done")
+
+    def test_a_path_does_not_hide_a_denied_command(self):
+        self.assert_denied("/usr/bin/git commit -n -m x", "/opt/homebrew/bin/gh pr merge 1",
+                           "/usr/bin/git push", "/usr/bin/env git commit -n -m x")
+
+    def test_git_options_before_the_subcommand_do_not_hide_it(self):
+        self.assert_denied("git --no-pager push", "git -P commit -n -m x",
+                           "git --git-dir=.git commit -n -m x", "git --work-tree . push")
+
+    def test_a_leading_redirect_does_not_hide_a_denied_command(self):
+        self.assert_denied("2>/dev/null git commit -n -m x", ">/dev/null 2>&1 gh pr merge 1")
+
+    def test_wrappers_nest(self):
+        self.assert_denied("sudo env A=1 nice -n 5 timeout 5 git commit -n -m x",
+                           "command nohup bash -c 'eval gh pr merge 1'")
+
+    def test_a_wrapper_it_cannot_read_is_denied_or_asks(self):
+        self.assert_denied("timeout --bogus 5 git commit -n -m x", "env -S 'gh pr merge 1'",
+                           "caffeinate -i git commit -n -m x", "ssh host gh pr merge 1")
+        for command in ("timeout --bogus 5 ls", "caffeinate -i ls", "sudo -h ls"):
+            with self.subTest(command=command):
+                self.assertEqual(pi(command), "ask")
+
+    def test_an_ask_rule_applies_through_a_wrapper(self):
+        for command in ("timeout 5 git reset --hard", "A=1 git rebase main",
+                        "nice find . -delete", "sudo python manage.py migrate"):
+            with self.subTest(command=command):
+                self.assertEqual(pi(command), "ask")
+                self.assertIsNone(codex(command))
+
+    def test_a_wrapper_is_allowed_only_when_it_and_what_it_runs_are(self):
+        rules = {"allow": ["ls", "timeout", "xargs"], "ask": ["git reset"],
+                 "deny": ["git commit -n"]}
+        cases = {"timeout 5 ls": "allow", "timeout 5 cat x": "ask",
+                 "timeout 5 git reset --hard": "ask", "timeout 5 git commit -n": "deny",
+                 "nice ls": "ask", "A=1 ls": "ask", "xargs ls": "ask"}
+        sys.path.insert(0, str(GUARD.parent))
+        from permissions import classify  # pylint: disable=import-outside-toplevel
+        for command, decision in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(classify(command, **rules)[0], decision)
 
     def test_codex_list_commands_are_read(self):
         out = run("--codex", {"tool_input": {"command": ["bash", "-lc", "git push --force"]}})

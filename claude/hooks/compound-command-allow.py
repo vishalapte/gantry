@@ -8,8 +8,15 @@ would without the hook: prompt, block, or allow. README.md, "Compound commands",
 rule, and test_compound_allow.py holds the examples of what should pass and what should not.
 
 Rules come from ~/.claude/settings.json and the project's .claude/settings.json and
-.claude/settings.local.json. The matching is gantry's one matcher, ~/.gantry/hooks/permissions.py;
-when that file is missing the hook prints nothing.
+.claude/settings.local.json. The decision is gantry's one matcher, permissions.classify in
+~/.gantry/hooks/permissions.py, which reads each part through the wrappers in front of it
+(`timeout`, `env`, `FOO=1`, `sh -c` and the rest); the hook approves only what it allows.
+When that file is missing the hook prints nothing.
+
+It also denies any command with a part that skips the commit hooks through a short-option
+cluster such as `git commit -qn`, read through any wrapper in front of it (permissions.skipping).
+No `Bash(...)` glob can tell that cluster from `--no-edit`, so the allow rule `git commit *`
+would run it, and Claude Code lets a hook's deny stop a call an allow rule matches.
 """
 
 import json
@@ -37,7 +44,8 @@ def rules(cwd, key):
 def main():
     sys.path.insert(0, str(GANTRY_HOOKS))
     try:
-        from permissions import matches, parts  # pylint: disable=import-outside-toplevel
+        # pylint: disable-next=import-outside-toplevel
+        from permissions import classify, commands, skipping
     except ImportError:
         return
     try:
@@ -45,17 +53,29 @@ def main():
         command = event["tool_input"]["command"]
     except (ValueError, KeyError, TypeError):
         return
+    found = commands(command) if isinstance(command, str) and command else None
+    if not found:
+        return
+    skipped = next(filter(None, (skipping(words) for words in found)), None)
+    if skipped:
+        decide("deny", skipped)
+        return
     cwd = Path(event.get("cwd") or ".")
     allow = rules(cwd, "allow")
-    stop = rules(cwd, "deny") + rules(cwd, "ask")
-    split = parts(command) if allow and command else None
-    if split and all(matches(p, allow) and not matches(p, stop) for p in split):
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "allow",
-            "permissionDecisionReason": "Every part of the compound command matches an allow "
-                                        "rule, and none a deny or ask rule",
-        }}))
+    if not allow:
+        return
+    decision, _ = classify(command, allow, rules(cwd, "ask"), rules(cwd, "deny"))
+    if decision == "allow":
+        decide("allow", "Every part of the compound command matches an allow rule, and none a "
+                        "deny or ask rule")
+
+
+def decide(decision, reason):
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": decision,
+        "permissionDecisionReason": reason,
+    }}))
 
 
 if __name__ == "__main__":
