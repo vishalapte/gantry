@@ -567,6 +567,80 @@ class Delete(Porkbun):
         self.assertEqual(out.count("DELETE"), 2)
         self.assertEqual(self.apis.writes, [])
 
+    def test_an_address_written_another_way_is_the_same_record(self):
+        apis = Account([{"name": "www", "type": "AAAA", "content": "2001:db8::1"},
+                        {"name": "www", "type": "A", "content": "not-an-address"}])
+        code, out = self.run_script(apis, "create", "AAAA", f"www.{D}", "2001:db8:0::1")
+        self.assertEqual(code, 0, out)
+        code, out = self.run_script(apis, "delete", "AAAA", f"www.{D}", "2001:DB8::1", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(apis.at("www", "AAAA"), [])
+        self.assertEqual(apis.at("www", "A"), ["not-an-address"])  # a zone value that does not parse stays
+
+    def test_a_txt_with_text_outside_its_quotes_is_not_its_quoted_part(self):
+        apis = Account([{"name": "", "type": "TXT", "content": '"v=x" extra'},
+                        {"name": "", "type": "TXT", "content": '"v=y" "z"'}])
+        code, out = self.run_script(apis, "delete", "TXT", D, "v=x", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertIn("[absent]", out)
+        code, out = self.run_script(apis, "delete", "TXT", D, "v=yz", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(apis.at("", "TXT"), ['"v=x" extra'])
+
+    def test_delete_with_prio_removes_only_the_record_at_that_priority(self):
+        apis = Account([{"name": "", "type": "MX", "content": "mx1.example.net", "prio": 10},
+                        {"name": "", "type": "MX", "content": "mx1.example.net", "prio": 20}])
+        code, out = self.run_script(apis, "delete", "MX", D, "mx1.example.net", "--prio", "20", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([r["prio"] for r in apis.records.values()], [10])
+
+
+class SameValue(Porkbun):
+    """A record spelled another way than the zone holds it, but equal in DNS, is the same record:
+    create plans nothing and writes nothing."""
+
+    def assert_same(self, rtype, stored, given, prio=0):
+        apis = Account([{"name": "www", "type": rtype, "content": stored, "prio": prio}])
+        code, out = self.run_script(apis, "create", rtype, f"www.{D}", given, "--prio", str(prio), "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(apis.writes, [], out)
+
+    def test_a_host_target_is_any_case_with_or_without_the_trailing_dot(self):
+        for rtype, stored, given, prio in (("CNAME", "sites.example.net", "Sites.Example.NET.", 0),
+                                           ("ALIAS", "sites.example.net", "SITES.example.net.", 0),
+                                           ("MX", "mx1.example.net", "MX1.Example.NET.", 10),
+                                           ("NS", "ns1.example.net", "NS1.example.net.", 0),
+                                           ("SRV", "5 5060 sip.example.net", "5 5060 SIP.Example.NET.", 10)):
+            with self.subTest(rtype):
+                self.assert_same(rtype, stored, given, prio)
+
+    def test_a_txt_split_into_quoted_strings_is_the_joined_value(self):
+        self.assert_same("TXT", "v=spf1 -all", '"v=spf1 " "-all"')
+
+    def test_srv_fields_are_compared_one_space_apart(self):
+        self.assert_same("SRV", "5 5060 sip.example.net", "5  5060\tsip.example.net", 10)
+
+    def test_an_srv_root_target_is_written_as_the_root(self):
+        apis = Account([])
+        code, out = self.run_script(apis, "create", "SRV", f"_sip._tcp.{D}", "0 0 .", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(apis.at("_sip._tcp", "SRV"), ["0 0 ."])
+
+    def test_an_https_or_svcb_target_is_any_case_with_or_without_the_trailing_dot(self):
+        for rtype in ("HTTPS", "SVCB"):
+            with self.subTest(rtype):
+                self.assert_same(rtype, "1 cdn.example.net alpn=h2", "1  CDN.Example.NET. alpn=h2")
+
+    def test_hex_data_is_any_case_and_may_be_split_by_spaces(self):
+        for rtype, stored, given in (("TLSA", "3 1 1 abcdef0123", "3 1 1 ABCDEF 0123"),
+                                     ("SSHFP", "4 2 abcdef", "4  2 ABCDEF"),
+                                     ("DS", "2371 13 2 abcdef01", "2371 13 2 ABCD EF01")):
+            with self.subTest(rtype):
+                self.assert_same(rtype, stored, given)
+
+    def test_a_caa_tag_is_any_case(self):
+        self.assert_same("CAA", '0 issue "letsencrypt.org"', '0 ISSUE "letsencrypt.org"')
+
 
 class Domain(Porkbun):
     def setUp(self):

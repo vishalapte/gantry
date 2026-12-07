@@ -59,7 +59,7 @@ Arguments
   <TYPE>     {types}
   <name>     the record's full name: example.com (apex), www.example.com, *.example.com
   <target>   the value: IPv4 for A, IPv6 for AAAA, a host for CNAME/ALIAS/MX/NS, text for TXT
-  --prio N   MX or SRV priority (create: 0; update: keeps the record's)
+  --prio N   MX or SRV priority (create: 0; update: keeps the record's; delete: only that one)
   --ttl N    seconds (create: 600; update: keeps the record's)
   --match P  update: edit only the <TYPE> record whose value starts with P (any case)
   --all      delete: remove every <TYPE> record at <name> when no target is given

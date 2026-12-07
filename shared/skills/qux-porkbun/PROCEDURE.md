@@ -24,7 +24,7 @@ records by hand in Porkbun's dashboard. With no arguments it prints its help, wi
 The name is the record's full name: the domain itself for the apex, `*.<domain>` for a
 wildcard. The script finds the domain it belongs to in the account. `--prio` sets an MX or SRV
 priority and `--ttl` the time to live; a create defaults to 0 and 600, an update keeps the
-record's own. Pass `--match` only when the prompt gives it, or when a dry run's `CONFLICT`
+record's own, and a delete removes only the records at that priority. Pass `--match` only when the prompt gives it, or when a dry run's `CONFLICT`
 names several records and the owner says which one: an apex TXT holds SPF beside site
 verifications, so `--match v=spf1` picks the SPF record.
 

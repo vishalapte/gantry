@@ -12,6 +12,7 @@ records/<owner>.toml, which the owner's module reads with declared().
 """
 
 import functools
+import ipaddress
 import re
 import sys
 import tomllib
@@ -29,15 +30,21 @@ RECORDS = Path(__file__).resolve().parent / "records"
 # A None prio or ttl means "keep the record's" on an update and "the provider's default" on a create.
 Record = namedtuple("Record", "sub type content prio ttl id", defaults=(0, 3600, None))
 
-HOST_TYPES = {"ALIAS", "CNAME", "MX", "NS", "SRV"}
+HOST_TYPES = {"ALIAS", "CNAME", "MX", "NS"}  # content that is one host name
+# Content that is fields: the index of the field that is a host name (SRV "weight port target",
+# HTTPS and SVCB "priority target params"), and the number of fields before hex data, which is any
+# case and may be split by spaces (RFC 4034 5.3, RFC 6698 2.2).
+HOST_FIELD = {"SRV": 2, "HTTPS": 1, "SVCB": 1}
+HEX_AFTER = {"DS": 3, "SSHFP": 2, "TLSA": 3}
 # The record types a zone holds here: Porkbun's list (A, MX, CNAME, ALIAS, TXT, NS, AAAA, SRV,
 # TLSA, CAA, HTTPS, SVCB, SSHFP).
-TYPES = HOST_TYPES | {"A", "AAAA", "CAA", "HTTPS", "SSHFP", "SVCB", "TLSA", "TXT"}
+TYPES = HOST_TYPES | {"SRV", "A", "AAAA", "CAA", "HTTPS", "SSHFP", "SVCB", "TLSA", "TXT"}
 # A name inside a domain, relative to it: labels of letters, digits, hyphens and underscores
 # (_dmarc, _tcp), the first of them possibly the wildcard *.
 LABEL = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
 SUB = re.compile(rf"(?:\*|{LABEL})(?:\.{LABEL})*")
 TXT_STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
+TXT_STRINGS = re.compile(rf"(?:{TXT_STRING.pattern}\s*)+")  # TXT data that is quoted strings only
 # An SPF record is a TXT starting with the token v=spf1 (RFC 7208 4.5); a DMARC record one starting
 # v=DMARC1, case and all (RFC 7489 6.4). A name holds at most one of each.
 SPF = re.compile(r"v=spf1(\s|$)", re.IGNORECASE)
@@ -157,14 +164,40 @@ def declared(owner):
 
 
 def normalize(record):
-    """Compare in one form: hosts lowercase without the trailing dot, TXT without quotes."""
+    """Compare in one form, which is also the form written: hosts as host() gives them, alone or
+    as a field, fields one space apart, hex data lowercase in one piece, a CAA tag lowercase
+    (RFC 8659 4.1), addresses in their canonical text (an address that does not parse stays as
+    written), and TXT without quotes when it is quoted strings only (anything else stays as
+    written). Content with too few fields for its type stays as written."""
     content = record.content.strip()
+    fields = content.split()
     if record.type in HOST_TYPES:
-        content = content.rstrip(".").lower()
-    elif record.type == "TXT" and content.startswith('"'):
+        content = host(content)
+    elif record.type in HOST_FIELD and len(fields) > HOST_FIELD[record.type]:
+        at = HOST_FIELD[record.type]
+        fields = content.split(None, at + 1)  # HTTPS and SVCB params stay as written
+        content = " ".join([*fields[:at], host(fields[at]), *fields[at + 1:]])
+    elif record.type in HEX_AFTER and len(fields) > HEX_AFTER[record.type]:
+        at = HEX_AFTER[record.type]
+        content = " ".join([*fields[:at], "".join(fields[at:]).lower()])
+    elif record.type == "CAA" and len(fields) >= 3:
+        flags, tag, value = content.split(None, 2)
+        content = f"{flags} {tag.lower()} {value}"
+    elif record.type in ("A", "AAAA"):
+        try:
+            content = str(ipaddress.ip_address(content))
+        except ValueError:
+            pass
+    elif record.type == "TXT" and TXT_STRINGS.fullmatch(content):
         content = unquote_txt(content) or content
     prio = record.prio if record.type in ("MX", "SRV") else 0
     return record._replace(content=content, prio=prio)
+
+
+def host(name):
+    """A host name in one form: lowercase without the trailing dot. The root "." stays, so an SRV
+    record's "no service" target (RFC 2782) and an HTTPS record's "this name" target keep it."""
+    return name if name == "." else name.rstrip(".").lower()
 
 
 def valid(record, domain):
@@ -312,14 +345,15 @@ def plan_one(request, current, placeholder=no_placeholder):
     and a DMARC record where another is held is a CONFLICT: a name holds one of each. update
     edits `old`, or the one record of the type at the name
     whose content starts with `match`; none, or several, is a CONFLICT. delete removes `old`,
-    or only the records whose content is the request's, or with no content the one record of the
-    type at the name; several is a CONFLICT naming them, unless `every` is set.
+    or only the records whose content (and prio, when given) is the request's, or with no content
+    the one record of the type at the name; several is a CONFLICT naming them, unless `every` is set.
     """
     want = request.record
     same = [r for r in current if r.sub == want.sub and r.type == want.type]
     filled = want._replace(prio=want.prio or 0)
     if request.verb == "delete":
-        gone = [request.old] if request.old else [r for r in same if want.content in ("", r.content)]
+        gone = [request.old] if request.old else [r for r in same if want.content in ("", r.content)
+                                                  and want.prio in (None, r.prio)]
         if not request.old and not want.content and len(gone) > 1 and not request.every:
             note = f"{len(gone)} {want.type} records at this name; give the one to delete, or pass --all"
             return [Step("CONFLICT", r, r.id, note) for r in gone]
