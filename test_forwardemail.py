@@ -297,6 +297,62 @@ class Aliases(Run):
         self.assertIn("Domain does not exist", out)
 
 
+class Case(Run):
+    """Case counts in text, URLs and PGP keys; an address, a domain or a choice is the same in any case."""
+
+    ALIAS = {"description": "Front desk", "labels": ["Sales"], "public_key": "mQINBabc",
+             "vacation_responder": {"is_enabled": True, "subject": "away", "message": "back monday"}}
+
+    def alias(self, recipients=("bob@example.net",)):
+        return FakeForwardEmail(aliases=[("info@example.com", recipients, dict(self.ALIAS))])
+
+    def test_a_recipient_address_in_another_case_is_the_same(self):
+        for verb in ("create", "update"):
+            with self.subTest(verb=verb):
+                api = self.alias(("bob@example.net", "alice@example.net"))
+                code, out = self.run_script(api, verb, "alias", "info@example.com", "Alice@Example.net", "BOB@example.net")
+                self.assertEqual(code, 0, out)
+
+    def test_another_recipient_is_a_change(self):
+        code, out = self.run_script(self.alias(), "update", "alias", "info@example.com", "rob@example.net")
+        self.assertEqual(code, 1, out)
+        self.assertIn("recipients: ['bob@example.net'] -> ['rob@example.net']", out)
+
+    def test_a_recipient_url_in_another_case_is_a_change(self):
+        api = self.alias(("https://example.net/Hook",))
+        code, out = self.run_script(api, "update", "alias", "info@example.com", "https://example.net/hook", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([w[0] for w in api.writes], ["update-alias"])
+
+    def test_text_and_keys_in_another_case_are_a_change(self):
+        for setting in ("description=front desk", "labels=sales", "public_key=mQINBABC",
+                        "vacation_responder_subject=Away", "vacation_responder_message=Back Monday"):
+            with self.subTest(setting=setting):
+                code, out = self.run_script(self.alias(), "update", "alias", "info@example.com", "--set", setting)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"{setting.partition('=')[0]}: ", out)
+
+    def test_the_same_text_is_ok(self):
+        code, out = self.run_script(self.alias(), "update", "alias", "info@example.com", "--set", "labels=Sales",
+                                    "--set", "vacation_responder_subject=away", "--set", "is_enabled=TRUE")
+        self.assertEqual(code, 0, out)
+
+    def test_a_domains_webhook_is_compared_exactly_and_its_plan_in_any_case(self):
+        api = FakeForwardEmail()
+        api.domains[D]["bounce_webhook"] = "https://example.net/Hook"
+        code, out = self.run_script(api, "update", "domain", D, "--set", "bounce_webhook=https://example.net/hook")
+        self.assertEqual(code, 1, out)
+        code, out = self.run_script(api, "create", "domain", D, "--set", "plan=Team", "--set", "smtp_port=25",
+                                    "--set", "bounce_webhook=https://example.net/Hook")
+        self.assertEqual(code, 0, out)
+
+    def test_a_field_not_set_is_not_the_word_none(self):
+        api = FakeForwardEmail()
+        api.domains[D]["bounce_webhook"] = None
+        code, out = self.run_script(api, "update", "domain", D, "--set", "bounce_webhook=none")
+        self.assertEqual(code, 1, out)
+
+
 class Paths(Run):
     """A domain, a name or an id is one path segment, however it is spelled."""
 

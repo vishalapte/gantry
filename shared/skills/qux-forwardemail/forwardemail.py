@@ -46,7 +46,8 @@ Arguments
 Rows printed
   ok        already as asked
   CREATE    adds it; the note shows the values sent
-  EDIT      changes it; each changed field is shown old -> new
+  EDIT      changes it; each changed field is shown old -> new. Case counts in text (description,
+            labels, the vacation reply), URLs and PGP keys, and in nothing else
   DELETE    removes it; the note says what it holds
   CONFLICT  cannot be applied (create of one that differs, update of one that does not exist)
   FAILED    refused by Forward Email; the note is its message
@@ -119,10 +120,17 @@ def read_back(obj, key):
     return False, None
 
 
-def same(old, new):
+def same(key, old, new):
+    """True when field `key` holds `new` already. Case counts in fc.EXACT_KEYS and in a URL, which
+    a recipient may be; nowhere else: Forward Email itself lowercases the addresses it saves.
+    A field that is not set (None) matches no value."""
+    def form(value):
+        text = str(value).lower() if isinstance(value, bool) else str(value)
+        return text if key in fc.EXACT_KEYS or "://" in text else text.lower()
+
     if isinstance(new, list) or isinstance(old, list):
-        return sorted(map(str, old or [])) == sorted(map(str, new or []))
-    return str(old).lower() == str(new).lower()
+        return sorted(map(form, old or [])) == sorted(map(form, new or []))
+    return old is not None and form(old) == form(new)
 
 
 def compare(obj, body):
@@ -132,7 +140,7 @@ def compare(obj, body):
         found, old = read_back(obj, key)
         if not found:
             unread.append(key)
-        elif not same(old, new):
+        elif not same(key, old, new):
             changes.append((key, old, new))
     return changes, unread
 

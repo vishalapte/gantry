@@ -35,6 +35,12 @@ ALIAS_KEYS = (
     "vacation_responder_subject", "vacation_responder_message",
 )
 LIST_KEYS = ("recipients", "labels")  # given as comma-separated text, sent as a list
+# The fields whose case is part of the value: a URL, a key and text people read. Every other field
+# is an address, a domain, a choice, a number or a boolean, and is the same in any case.
+EXACT_KEYS = (
+    "bounce_webhook", "description", "labels", "public_key", "vacation_responder_subject",
+    "vacation_responder_message",
+)
 
 
 def value_of(key, text):
