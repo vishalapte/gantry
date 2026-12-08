@@ -16,7 +16,7 @@ from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 from unittest import mock
 
-from test_mail import MailCase, local_zone, store
+from test_mail import MailCase, local_zone, stem
 
 dmarc = sys.modules["mail_dmarc"]
 
@@ -111,7 +111,7 @@ def signed_by(domain):
 
 class DmarcCase(MailCase):
     def put(self, raw, *, account="dmarc@example.org", name="a", month="2026/11", auth=True):
-        """Store a report as ingest would: given a Message-ID `<name@rcv.example>`, as a stored
+        """Store a report as wicket would: given a Message-ID `<name@rcv.example>`, as a stored
         message carries, filed under messages/<month>/ by the stem of its bytes.
 
         `auth` is the receiver's header prepended above it: True for a DKIM pass by the From
@@ -124,7 +124,7 @@ class DmarcCase(MailCase):
         raw = b"Message-ID: <" + name.encode() + b"@rcv.example>" + eol + raw
         folder = self.root / account / "messages" / month
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / f"{store.message_stem(raw)}.eml").write_bytes(raw)
+        (folder / f"{stem(raw)}.eml").write_bytes(raw)
 
     def scan(self, **kwargs):
         return dmarc.dmarc(store=self.root, today=kwargs.pop("today", TODAY), **kwargs)

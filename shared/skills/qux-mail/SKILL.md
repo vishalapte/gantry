@@ -2,7 +2,7 @@
 name: qux-mail
 description: >
   A mail store and outgoing mail: search stored mail by header or a Gmail-style query,
-  resolve a message-id to its stored .eml, file a tracked .eml into the store, pin the .eml of
+  resolve a message-id to its stored .eml, pin the .eml of
   given message-ids so nothing can delete them, draft a message, send a draft through AWS
   SES, read and rank every DMARC report in the store, and set a domain's DNS for a mail
   service (fastmail, forwardemail) to send, receive or both, from a prompt such as "/qux-mail search --from alice@example.com",
@@ -10,7 +10,7 @@ description: >
   the verb. Writes dry-run first, and nothing is sent until the owner approves the draft
   that was shown. Every path comes from the consumer (a flag or an ENINE_MAIL_*
   variable); it refuses when one is unset. Use for "find the mail from <someone>", "where is
-  message <id>", "file this .eml", "pin these messages", "draft an email", "send the draft to <someone>",
+  message <id>", "file this .eml" (through wicket), "pin these messages", "draft an email", "send the draft to <someone>",
   or "set up <domain> for fastmail".
 ---
 
@@ -24,7 +24,6 @@ arguments it prints its help, with examples.
 |---|---|---|
 | `search` | finds stored mail by `--from --to --cc --bcc --subject --after --before`, or `--query` in Gmail's syntax, newest first; each term matches whole words, and `word*` a prefix | nothing |
 | `resolve <message-id>` | prints the stored .eml's path | nothing |
-| `ingest <file.eml>...` | files a tracked .eml into the store on the harvest's layout; moves it, or keeps it with `--copy` | with `--apply` |
 | `pin <message-id>...` | locks each id's stored .eml immutable; `--check` reports any unlocked or missing; `--unpin <id>...` unlocks | with `--apply` |
 | `draft` | with message args, builds a draft, the exact bytes SES will get, and shows it; with an ID and message args, adds an edit to that draft; with none, lists drafts and sent lines; with an ID or `ID/EDIT`, shows it | a draft, never a send |
 | `send ID/EDIT` | shows that edit as it will go; with `--apply` sends it through SES, when it is the draft's newest | with `--apply` |
@@ -40,8 +39,7 @@ each one, and the skill uses only what it is given.
 
 | Path | Flag | Variable | Used by |
 |---|---|---|---|
-| the mail store | `--store DIR` | `ENINE_MAIL_STORE` | `search`, `resolve`, `ingest`, `pin`, `dmarc`; a reply's threading |
-| the owner-address file | `--identity FILE` | `ENINE_MAIL_IDENTITY` | `ingest` |
+| the mail store | `--store DIR` | `ENINE_MAIL_STORE` | `search`, `resolve`, `pin`, `dmarc`; a reply's threading |
 | the sender config | `--senders FILE` | `ENINE_MAIL_SENDERS` | building a draft |
 | the drafts folder | `--drafts DIR` | `ENINE_MAIL_DRAFTS` | `draft`, `send`, `delete`, `settle` |
 | the sent log | `--sent FILE` | `ENINE_MAIL_SENT` | `draft` with no args, `send --apply`, `settle`; a reply's threading |
@@ -58,7 +56,7 @@ them. A path guessed wrong reads or writes someone else's mail, so a missing one
 
 1. IF the prompt gives no arguments, THEN run `mail.py` and show its output as the help.
 2. IF the prompt names no verb, THEN ask with AskUserQuestion: `search`, `draft`, `send`, `resolve`.
-3. Say in that question that Other takes `delete`, `settle`, `ingest`, `pin`, `dmarc` or `configure`.
+3. Say in that question that Other takes `delete`, `settle`, `pin`, `dmarc` or `configure`.
 4. Do not mark any option "(Recommended)".
 
 **Why:** AskUserQuestion holds four options, so the verbs the owner uses least go under Other.
@@ -110,19 +108,34 @@ passing mail passed DKIM: a report describes its own day, and the hole may be fi
 Exit 1 means a recent high threat, a recent failure report, or a high hole; exit 0
 means none of these.
 
-## Write: ingest, pin
+## Write: pin
 
 1. Always run the command first without `--apply`, and read every row.
 2. IF every row is already as asked, THEN report that and stop.
-3. Show the owner every row the run would change, and every `skip`, `DANGLING` or `UNRESOLVED` row.
+3. Show the owner every row the run would change, and every `DANGLING` or `UNRESOLVED` row.
 4. Ask the owner with AskUserQuestion, in the same turn: "Apply" or "Do not apply".
 5. IF the owner chooses "Apply", THEN run the same command with `--apply`.
 6. IF the owner chooses anything else, THEN stop and write nothing.
 7. After `--apply`, paste the final output and the exit code.
 8. For `pin --check`, report every `UNLOCKED` and `DANGLING` row; `--check` writes nothing.
 
-**Why:** `ingest` moves the source file unless `--copy` is given, and a pinned file cannot be
-deleted until it is unpinned. Invoking the skill does not approve rows the owner has not seen.
+**Why:** a pinned file cannot be deleted until it is unpinned. Invoking the skill does not approve
+rows the owner has not seen.
+
+## File an .eml
+
+Only wicket files into the store; `mail.py` has no verb for it.
+
+1. Run `wicket ingest --src <file> --dry-run`, which writes nothing, and show the owner what it prints.
+2. IF it reports the message unrouted, THEN tell the owner that no account claims it, and stop.
+3. Ask the owner with AskUserQuestion: "File it", "File it and keep the original" or "Do not file".
+4. IF the owner chooses "File it", THEN run it without `--dry-run`; the original goes to the Trash.
+5. IF the owner wants the original kept, THEN add `--no-delete`.
+6. Paste its final output and the exit code, and name every file it did not file.
+7. Do not copy a file into the store or make an account folder by hand.
+
+**Why:** wicket knows the accounts and their aliases and records each message in its manifest. A
+folder made for an address it lists as an alias makes it refuse the whole alias map.
 
 ## Draft
 

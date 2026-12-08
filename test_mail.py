@@ -1,9 +1,9 @@
-"""Tests for shared/skills/qux-mail: the store, ingest, resolve, pin and the command line.
+"""Tests for shared/skills/qux-mail: the store, resolve, pin and the command line.
 Run: python3 -m unittest test_mail test_mail_search test_mail_send test_mail_dmarc
 
 Lives at the repo root for the reason test_git_boundary.py gives: a top-level file is never
 installed. The scripts hold no path: every path they read or write (the mail store,
-the owner-address file, the sender config, the drafts folder, the sent log) comes from a flag
+the sender config, the drafts folder, the sent log) comes from a flag
 or an ENINE_MAIL_* variable, and MailCase sets only temp-dir values after removing any the
 environment had. Every address, name and message-id here is made up.
 """
@@ -11,6 +11,8 @@ environment had. Every address, name and message-id here is made up.
 import contextlib
 import email
 import email.policy
+import email.utils
+import hashlib
 import io
 import json
 import os
@@ -19,7 +21,6 @@ import sys
 import tempfile
 import time
 import unittest
-from email.policy import default as default_policy
 from pathlib import Path
 from unittest import mock
 
@@ -54,9 +55,9 @@ def local_zone(name):
 
 
 class MailCase(unittest.TestCase):
-    """A temp dir holding every path the scripts touch, and the owner's identity in it.
+    """A temp dir holding every path the scripts touch.
 
-    The five paths are given the way a consumer gives them, by ENINE_MAIL_* variables, and
+    The four paths are given the way a consumer gives them, by ENINE_MAIL_* variables, and
     any such variable already in the environment is removed first, so no test reads a real path.
     """
 
@@ -64,24 +65,22 @@ class MailCase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(self._remove)
         self.root = self.tmp / "mail"
-        self.identity = self.tmp / "identity.json"
         self.senders = self.tmp / "senders.toml"
         self.drafts = self.tmp / "out" / "drafts"
         self.sent = self.tmp / "out" / "sent.jsonl"
         environ = {key: value for key, value in os.environ.items() if not key.startswith("ENINE_MAIL_")}
-        environ.update(ENINE_MAIL_STORE=str(self.root), ENINE_MAIL_IDENTITY=str(self.identity),
-                       ENINE_MAIL_SENDERS=str(self.senders), ENINE_MAIL_DRAFTS=str(self.drafts),
+        environ.update(ENINE_MAIL_STORE=str(self.root), ENINE_MAIL_SENDERS=str(self.senders), ENINE_MAIL_DRAFTS=str(self.drafts),
                        ENINE_MAIL_SENT=str(self.sent))
         patcher = mock.patch.dict(os.environ, environ, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.identity.write_text(json.dumps({"owner_addresses": [OWNER]}))
 
-    def owners(self):
-        return store.owner_addresses(self.identity)
-
-    def ingest(self, src, **kwargs):
-        return store.ingest(src, store=self.root, identity=self.identity, **kwargs)
+    def filed(self):
+        """eml(OWNER, "bob@example.org") in the store where wicket would file it; its path."""
+        path = self.root / OUTBOUND_RELPATH
+        path.parent.mkdir(parents=True)
+        path.write_bytes(eml(OWNER, "bob@example.org"))
+        return path
 
     def resolve(self, message_id):
         return store.resolve(message_id, self.root)
@@ -114,12 +113,15 @@ def eml(from_addr, to_addr, *, msgid=MSGID, date="Wed, 08 Jul 2026 09:56:11 -040
 
 
 def parsed(raw):
-    return email.message_from_bytes(raw, policy=default_policy)
+    return email.message_from_bytes(raw, policy=email.policy.default)
 
 
-# Where ingest files eml(OWNER, "bob@example.org"): the owner's account (outbound), the month of its
-# Date header in UTC (09:56 -0400 on 8 July 2026 is 13:56Z, July), and the file named by its stem.
-OUTBOUND_RELPATH = f"{OWNER}/messages/2026/07/{store.message_stem(eml(OWNER, 'bob@example.org'))}.eml"
+def stem(raw):
+    """A file name for a stored message. wicket makes the real one; nothing here computes it."""
+    return hashlib.sha1(raw).hexdigest()[:16]
+
+
+OUTBOUND_RELPATH = f"{OWNER}/messages/2026/07/{stem(eml(OWNER, 'bob@example.org'))}.eml"
 
 
 def store_walks(glob):
@@ -142,9 +144,9 @@ class Isolation(MailCase):
             self.assertNotIn("expanduser(\"~", source, module.__name__)
 
 
-VARIABLES = {"store": "ENINE_MAIL_STORE", "identity": "ENINE_MAIL_IDENTITY", "senders": "ENINE_MAIL_SENDERS",
+VARIABLES = {"store": "ENINE_MAIL_STORE", "senders": "ENINE_MAIL_SENDERS",
              "drafts": "ENINE_MAIL_DRAFTS", "sent": "ENINE_MAIL_SENT"}
-FLAGS = {"store": "--store", "identity": "--identity", "senders": "--senders", "drafts": "--drafts", "sent": "--sent"}
+FLAGS = {"store": "--store", "senders": "--senders", "drafts": "--drafts", "sent": "--sent"}
 SENDER_CONFIG = '[defaults]\nregion = "us-east-1"\n[domains."example.org"]\nprofile = "p"\n'
 
 
@@ -172,9 +174,9 @@ class PathsFromTheConsumer(MailCase):
         self.assertEqual((code, out), (2, ""))
         self.assertIn("search needs the mail store: pass --store DIR or set ENINE_MAIL_STORE", err)
         with self.only():
-            code, _, err = self.run_cli("ingest", str(self.body))
-        self.assertIn("--store DIR or set ENINE_MAIL_STORE", err)
-        self.assertIn("--identity FILE or set ENINE_MAIL_IDENTITY", err)
+            code, _, err = self.run_cli("draft")
+        self.assertIn("--drafts DIR or set ENINE_MAIL_DRAFTS", err)
+        self.assertIn("--sent FILE or set ENINE_MAIL_SENT", err)
 
     def test_each_path_from_its_flag_before_or_after_the_verb(self):
         with self.only():
@@ -183,11 +185,6 @@ class PathsFromTheConsumer(MailCase):
             argv = ["draft", *self.message, "--senders", str(self.senders), "--drafts", str(self.drafts)]
             self.assertEqual(self.run_cli(*argv)[0], 0)
             self.assertEqual(self.run_cli("--drafts", str(self.drafts), "--sent", str(self.sent), "draft")[0], 0)
-            src = self.tmp / "m.eml"
-            src.write_bytes(eml(OWNER, "bob@example.org"))
-            code, out, _ = self.run_cli("ingest", str(src), "--store", str(self.root), "--identity", str(self.identity))
-            self.assertEqual(code, 1)
-            self.assertIn(OUTBOUND_RELPATH, out)  # the identity file made it outbound
 
     def test_a_flag_beats_its_variable(self):
         wrong = self.tmp / "wrong-store"
@@ -205,12 +202,9 @@ class PathsFromTheConsumer(MailCase):
     def test_each_verb_needs_only_its_own_paths(self):
         self.run_cli("draft", *self.message)  # a draft, with every path set
         (draft_id,) = send_module.ids(self.drafts)
-        src = self.tmp / "m.eml"
-        src.write_bytes(eml(OWNER, "bob@example.org"))
         cases = [
             (("search", "--subject", "x"), ("store",)),
             (("resolve", MSGID), ("store",)),
-            (("ingest", str(src)), ("store", "identity")),
             (("draft",), ("drafts", "sent")),
             (("draft", draft_id), ("drafts",)),
             (("send", draft_id), ("drafts",)),
@@ -248,94 +242,17 @@ class Store(MailCase):
         self.assertIsNone(store.normalize_message_id("  "))
         self.assertIsNone(store.normalize_message_id(None))
 
-    def test_account_outbound_is_owner_from_not_counterparty(self):
-        self.assertEqual(store.account_of(parsed(eml(OWNER, "bob@example.org")), self.owners()), OWNER)
-
-    def test_account_inbound_prefers_delivery_header_alias(self):
-        raw = (b"From: noreply@bookings.example.net\r\nTo: svc@example.org\r\n"
-               b"Delivered-To: svc@example.org\r\nDate: Thu, 30 Apr 2026 11:59:47 +0000\r\n"
-               b"Message-ID: <x@y.example>\r\nSubject: hi\r\n\r\nbody\r\n")
-        self.assertEqual(store.account_of(parsed(raw), self.owners()), "svc@example.org")
-
-    def test_account_canonicalizes_plus_tag(self):
-        raw = (b"From: shop@store.example\r\nDelivered-To: owner+deals@example.com\r\n"
-               b"Date: Thu, 30 Apr 2026 11:59:47 +0000\r\nMessage-ID: <z@y.example>\r\nSubject: hi\r\n\r\nbody\r\n")
-        self.assertEqual(store.account_of(parsed(raw), self.owners()), OWNER)
-
-    def test_no_identity_file_reads_as_no_owner(self):
-        absent = self.tmp / "absent.json"
-        self.assertEqual(store.owner_addresses(absent), frozenset())
-
-
-# wicket's checkout: WICKET_SRC, else the owner's standard clone. Read only by StemParity.
-WICKET_SRC = Path(os.environ.get("WICKET_SRC") or Path.home() / "dev" / "personal" / "wicket" / "src")
-
-# Messages that exercise every input of the stem and the month: an offset Date, a missing and an
-# unreadable Date (with and without Received), no Message-ID, no From, an id parsed short by
-# policy.default, a non-ASCII id, folded headers, a display name, and CRLF line ends.
-PARITY_CASES = [
-    b"Message-ID: <a@x>\nFrom: Them <Them@Acme.com>\nDate: Mon, 06 Jul 2026 14:30:00 +0530\n\nb\n",
-    b"Message-ID: <a@x>\nFrom: them@acme.com\n\nb\n",
-    b"Message-ID: <a@x>\nFrom: them@acme.com\nDate: +0530\nReceived: from a by b; Tue, 30 Jun 2026 23:59:00 -0400\n\nb\n",
-    b"From: them@acme.com\nDate: Mon, 06 Jul 2026 09:00:00 +0000\n\nb\n",
-    b"Message-ID: <a@x>\nDate: Mon, 06 Jul 2026 09:00:00 +0000\n\nb\n",
-    b"Message-ID: <urn:correios:msg:1@amazon.com>\nFrom: a@b.com\nDate: Fri, 01 Mar 2024 09:00:00 GMT\n\nb\n",
-    "Message-ID: <caf\u00e9@x>\nFrom: a@b.com\nDate: Fri, 01 Mar 2024 09:00:00 +0000\n\nb\n".encode(),
-    b"Message-ID:\r\n <Folded@X>\r\nFrom: \"Last, First\"\r\n <First.Last@Example.org>\r\n"
-    b"Date: Sun, 31 Dec 2023 23:30:00 -0100\r\n\r\nb\r\n",
-    b"Subject: nothing else\n\nb\n",
-    b"Message-ID: <far@x>\nFrom: a@b.com\nDate: Fri, 31 Dec 9999 23:00:00 -0100\n\nb\n",
-]
-
-
-class StemParity(unittest.TestCase):
-    """mail_store's stem and month are wicket.message's, case for case (ADR-MAIL, 2026-11-14).
-
-    The two repos import nothing from each other, so the rule has two copies; this test holds
-    them equal. It loads wicket from its checkout at test time only, and skips, saying why, when
-    that checkout is absent or predates the rule.
-    """
-
-    def wicket_message(self):
-        if not (WICKET_SRC / "wicket" / "message.py").exists():
-            self.skipTest(f"no wicket checkout at {WICKET_SRC}; set WICKET_SRC")
-        sys.path.insert(0, str(WICKET_SRC))
-        try:
-            import wicket.message as wicket_message  # pylint: disable=import-outside-toplevel
-        finally:
-            sys.path.remove(str(WICKET_SRC))
-        if not hasattr(wicket_message, "message_stem"):
-            self.skipTest(f"the wicket checkout at {WICKET_SRC} predates message_stem")
-        return wicket_message
-
-    def test_the_stem_and_month_match_wickets_on_every_case(self):
-        from datetime import datetime, timezone  # pylint: disable=import-outside-toplevel
-
-        theirs = self.wicket_message()
-        fallback = datetime(2020, 1, 1, tzinfo=timezone.utc)
-        for raw in PARITY_CASES:
-            with self.subTest(raw=raw[:40]):
-                self.assertEqual(store.message_stem(raw), theirs.message_stem(raw))
-                self.assertEqual(store.message_date(raw, fallback), theirs.message_date(raw, fallback))
-
 
 class LayoutGuards(MailCase):
-    """The new layout's guarantees: an unmigrated store is refused, each account keeps its own
-    copy, a held copy whose Subject differs is reported, a link is never filed, and a filed
-    file is read-only and never written over."""
+    """An unmigrated store is refused, and a dot directory is no account."""
 
-    def test_an_account_still_on_archive_is_refused_by_ingest_resolve_and_search(self):
+    def test_an_account_still_on_archive_is_refused_by_resolve_and_search(self):
         (self.root / OWNER / "archive").mkdir(parents=True)
-        src = self.tmp / "m.eml"
-        src.write_bytes(eml(OWNER, "bob@example.org"))
-        with self.assertRaisesRegex(store.Refusal, "run `wicket migrate` first"):
-            store.ingest(src, store=self.root, identity=self.identity, dry_run=True)
         with self.assertRaisesRegex(store.Refusal, "run `wicket migrate` first"):
             store.resolve(MSGID, self.root)
         code, _, err = self.run_cli("search", "--subject", "x")
         self.assertEqual(code, 2)
         self.assertIn("run `wicket migrate` first", err)
-        self.assertTrue(src.exists())
 
     def test_a_dot_dir_is_not_an_account(self):
         """wicket's backups sit beside the accounts: one still on archive/ refuses nothing, and
@@ -359,148 +276,22 @@ class LayoutGuards(MailCase):
         self.assertIn(str(own), out)
         self.assertNotIn(".backup", out)
 
-    def test_another_accounts_copy_does_not_count(self):
-        other = self.root / "other@example.net"
-        held = other / "messages" / "2026" / "07" / "18f2aa00bb11cc22.eml"
-        held.parent.mkdir(parents=True)
-        held.write_bytes(eml(OWNER, "bob@example.org"))
-        (other / "manifest").mkdir()
-        (other / "manifest" / "2026.jsonl").write_text(
-            json.dumps({"id": MSGID, "stem": held.stem, "downloaded": True}) + "\n")
-        src = self.tmp / "m.eml"
-        src.write_bytes(eml(OWNER, "bob@example.org"))
-        info = store.ingest(src, store=self.root, identity=self.identity)
-        self.assertEqual(info["action"], "filed")
-        self.assertTrue(info["path"].startswith(str(self.root / OWNER / "messages")))
 
-    def test_a_held_copy_whose_subject_differs_is_reported_and_its_source_kept(self):
-        raw = eml(OWNER, "bob@example.org")
-        rewritten = raw.replace(b"Subject: ", b"Subject: [CATCH-ALL] ", 1)
-        self.assertEqual(store.message_stem(raw), store.message_stem(rewritten))
-        held = self.root / OUTBOUND_RELPATH
-        held.parent.mkdir(parents=True)
-        held.write_bytes(raw)
-        src = self.tmp / "m.eml"
-        src.write_bytes(rewritten)
-        info = store.ingest(src, store=self.root, identity=self.identity)
-        self.assertEqual(info["action"], "exists")
-        self.assertIn("[CATCH-ALL]", info["subject_differs"]["this"])
-        self.assertTrue(src.exists())
-        self.assertEqual(held.read_bytes(), raw)
+class OnlyWicketFiles(MailCase):
+    """mail.py has no verb that files: the store's accounts and names are wicket's."""
 
-    def test_a_link_is_skipped_not_filed(self):
-        target = self.tmp / "real.eml"
-        target.write_bytes(eml(OWNER, "bob@example.org"))
-        link = self.tmp / "link.eml"
-        link.symlink_to(target)
-        code, _, err = self.run_cli("ingest", str(link), "--apply")
-        self.assertEqual(code, 1)
-        self.assertIn("skip (a link)", err)
-        self.assertFalse((self.root / OUTBOUND_RELPATH).exists())
-
-    def test_a_filed_message_is_read_only(self):
-        src = self.tmp / "m.eml"
-        src.write_bytes(eml(OWNER, "bob@example.org"))
-        info = store.ingest(src, store=self.root, identity=self.identity)
-        self.assertEqual(os.stat(info["path"]).st_mode & 0o777, 0o444)
-
-
-class Ingest(MailCase):
-    RELPATH = OUTBOUND_RELPATH
-
-    def source(self, name="msg.eml"):
-        src = self.tmp / name
-        src.write_bytes(eml(OWNER, "bob@example.org"))
-        return src
-
-    def test_a_dry_run_prints_the_target_and_writes_nothing(self):
-        src = self.source()
-        code, out, _ = self.run_cli("ingest", str(src))
-        self.assertEqual(code, 1)
-        self.assertIn(f"plan    {self.RELPATH}  <-  msg.eml", out)
-        self.assertIn("Dry run: nothing written", out)
-        self.assertTrue(src.exists())
-        self.assertFalse((self.tmp / "mail").exists())
-
-    def test_apply_moves_it_and_is_idempotent(self):
-        src = self.source()
-        code, out, _ = self.run_cli("ingest", str(src), "--apply")
-        self.assertEqual(code, 0)
-        self.assertIn(f"filed   {self.RELPATH}", out)
-        self.assertTrue((self.tmp / "mail" / self.RELPATH).exists())
-        self.assertFalse(src.exists())
-        # Filing an identical copy again changes nothing and consumes the duplicate.
-        again = self.source("again.eml")
-        code, out, _ = self.run_cli("ingest", str(again), "--apply")
-        self.assertEqual(code, 0)
-        self.assertIn("exists", out)
-        self.assertFalse(again.exists())
-
-    def test_copy_keeps_the_source(self):
-        src = self.source()
-        self.assertEqual(self.run_cli("ingest", str(src), "--apply", "--copy")[0], 0)
-        self.assertTrue(src.exists())
-        self.assertEqual((self.tmp / "mail" / self.RELPATH).read_bytes(), src.read_bytes())
-
-    def test_a_message_wicket_already_stored_is_exists_and_nothing_is_written(self):
-        # wicket's copy, under a stem the manifest records rather than the one ingest computes.
-        folder = self.tmp / "mail" / OWNER / "messages" / "2026" / "07"
-        folder.mkdir(parents=True)
-        harvested = folder / "18f2aa00bb11cc22.eml"
-        harvested.write_bytes(eml(OWNER, "bob@example.org").replace(b"\r\nSubject", b"\r\nX-Harvested: 1\r\nSubject"))
-        write_manifest(self.tmp / "mail" / OWNER, [{"id": MSGID, "downloaded": True, "stem": harvested.stem}])
-        src = self.source()
-        for flags in ((), ("--apply",)):
-            code, out, _ = self.run_cli("ingest", str(src), *flags)
-            self.assertEqual(code, 0, out)
-            self.assertIn(f"exists  {OWNER}/messages/2026/07/{harvested.name}", out)
-        self.assertFalse((self.tmp / "mail" / self.RELPATH).exists())
-        self.assertTrue(src.exists())  # not byte-identical, so the source is kept
-
-    def test_a_stored_copy_with_other_bytes_is_never_overwritten(self):
-        target = self.tmp / "mail" / self.RELPATH
-        target.parent.mkdir(parents=True)
-        target.write_bytes(b"the stored copy")
-        src = self.source()
-        code, out, _ = self.run_cli("ingest", str(src), "--apply")
-        self.assertEqual(code, 0, out)
-        self.assertIn("exists", out)
-        self.assertEqual(target.read_bytes(), b"the stored copy")
-        self.assertTrue(src.exists())
-
-    def test_a_recipient_that_is_not_a_plain_address_files_under_unknown_inside_the_store(self):
-        # The account folder comes from the message's own headers, which anyone can write.
-        for n, to in enumerate(("../out/pwn@example.org", "..", "/abs/pwn@example.org",
-                                "a\\b@example.org", ".hidden@example.org")):
-            with self.subTest(to=to):
-                src = self.tmp / f"hostile{n}.eml"
-                src.write_bytes(eml("eve@example.net", to, msgid=f"h{n}@example.net"))
-                info = self.ingest(src)
-                self.assertEqual(info["action"], "filed")
-                self.assertEqual(info["account"], store.UNKNOWN_ACCOUNT)
-                self.assertTrue(Path(info["path"]).resolve().is_relative_to(self.root.resolve()))
-        self.assertFalse((self.tmp / "out").exists())
-
-    def test_a_missing_file_is_skipped_and_exits_1(self):
-        code, _, err = self.run_cli("ingest", str(self.tmp / "nope.eml"), "--apply")
-        self.assertEqual(code, 1)
-        self.assertIn("skip (not a file)", err)
-
-    def test_json(self):
-        code, out, _ = self.run_cli("ingest", str(self.source()), "--json")
-        self.assertEqual(code, 1)
-        result = json.loads(out)
-        self.assertTrue(result["dry_run"])
-        self.assertEqual(result["files"][0]["relpath"], self.RELPATH)
+    def test_there_is_no_ingest(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            mail.main(["ingest", "m.eml", "--apply"])
+        self.assertFalse(self.root.exists())
+        self.assertIn("wicket ingest --src FILE", self.run_cli()[1])
 
 
 class Resolve(MailCase):
     def test_resolve_finds_by_message_id(self):
-        src = self.tmp / "msg.eml"
-        src.write_bytes(eml(OWNER, "bob@example.org"))
-        self.ingest(src, move=True)
+        filed = self.filed()
         hit = self.resolve(MSGID)
-        self.assertEqual(hit, self.root / OUTBOUND_RELPATH)
+        self.assertEqual(hit, filed)
         self.assertIsNone(self.resolve("no-such-id@nowhere.example"))
         code, out, _ = self.run_cli("resolve", f"<{MSGID}>")
         self.assertEqual((code, out.strip()), (0, str(hit)))
@@ -657,9 +448,7 @@ class ResolveFromManifest(MailCase):
     def test_several_ids_mix_manifest_and_walk(self):
         from_row = self.harvested("4444000000000001", b" <mix-0001@mail.example.org>")
         walked = self.harvested("4444000000000002", b" <mix-0002@mail.example.org>")
-        src = self.tmp / "msg.eml"
-        src.write_bytes(eml(OWNER, "bob@example.org"))
-        filed = Path(self.ingest(src, move=True)["path"])
+        filed = self.filed()
         write_manifest(self.tmp / "mail" / OWNER, [self.row("mix-0001@mail.example.org", from_row.stem)])
         found = self.resolve_many(["mix-0001@mail.example.org", MSGID, "mix-0002@mail.example.org"])
         self.assertEqual(found, {"mix-0001@mail.example.org": from_row, MSGID: filed,
@@ -687,9 +476,7 @@ class PinHarvested(MailCase):
 class Pin(MailCase):
     def setUp(self):
         super().setUp()
-        src = self.tmp / "msg.eml"
-        src.write_bytes(eml(OWNER, "bob@example.org"))
-        self.path = Path(self.ingest(src, move=True)["path"])
+        self.path = self.filed()
 
     def test_a_dry_run_lists_what_would_lock_and_locks_nothing(self):
         code, out, _ = self.run_cli("pin", MSGID)
@@ -839,9 +626,8 @@ class MailDates(unittest.TestCase):
         with local_zone("Asia/Kolkata"):
             minus = eml.msg_date(email.message_from_string(f"Date: {self.MINUS}\n\nb\n"))
             plus = eml.msg_date(email.message_from_string(f"Date: {self.PLUS}\n\nb\n"))
-            stored = store._parse_date(self.MINUS)  # pylint: disable=protected-access
         self.assertEqual(minus, plus)
-        self.assertEqual(minus[0], stored.timestamp())
+        self.assertEqual(minus[0], email.utils.parsedate_to_datetime(self.PLUS).timestamp())
 
     def test_msg_date_day_is_the_senders_calendar_day(self):
         """The day is the Date's own calendar day; the epoch is the instant. 23:00 +0900 on 1 June
@@ -851,7 +637,7 @@ class MailDates(unittest.TestCase):
                  ("Tue, 2 Jun 2026 02:00:00 +0900", "Mon, 1 Jun 2026 17:00:00 +0000", "2026-06-02"))
         for when, utc, day in cases:
             msg = email.message_from_string(f"Date: {when}\n\nb\n")
-            instant = store._parse_date(utc).timestamp()  # pylint: disable=protected-access
+            instant = email.utils.parsedate_to_datetime(utc).timestamp()
             for zone in ("Pacific/Auckland", "Asia/Kolkata", "America/Los_Angeles"):
                 with self.subTest(when=when, zone=zone), local_zone(zone):
                     self.assertEqual(eml.msg_date(msg), (instant, day))
@@ -866,7 +652,7 @@ class CommandLine(MailCase):
             self.assertIn(f"mail.py {verb}", out)
 
     def test_every_verb_takes_json(self):
-        required = {"resolve": ["x"], "ingest": ["x"], "configure": ["example.com", "--service", "fastmail"],
+        required = {"resolve": ["x"], "configure": ["example.com", "--service", "fastmail"],
                     "delete": ["x"], "settle": ["x", "--not-sent"]}
         for verb in mail.VERBS:
             argv = [verb, *required.get(verb, [])]

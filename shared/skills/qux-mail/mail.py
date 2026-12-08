@@ -1,12 +1,11 @@
 #!/usr/bin/env python3.14
-"""Search, resolve, file and pin the mail in a mail store, draft and send mail through AWS SES,
+"""Search, resolve and pin the mail in a mail store, draft and send mail through AWS SES,
 and set a domain's DNS for a mail service.
 
 Usage
   mail.py search [--from T] [--to T] [--cc T] [--bcc T] [--subject T] [--after D] [--before D]
                  [--query Q] [--account MAILBOX] [--limit N]
   mail.py resolve <message-id>
-  mail.py ingest <file.eml>... [--copy] [--apply]
   mail.py pin <message-id>... [--check | --apply]
   mail.py pin --unpin <message-id>... [--apply]
   mail.py draft [ID] [--from A --to A --subject S --body FILE] [--cc A] [--bcc A] [--reply-to A]
@@ -26,8 +25,6 @@ Examples
   mail.py search --query 'from:example.org subject:(dues OR invoice)'
   mail.py search --subject "art*"                                Art, Arts, Artwork; not Smart
   mail.py resolve "<abc123@mail.example.com>"                    the stored .eml for a message-id
-  mail.py ingest ~/Downloads/note.eml                            where it would file; writes nothing
-  mail.py ingest ~/Downloads/note.eml --apply                    file it (moves it; --copy keeps it)
   mail.py pin abc123@mail.example.com                            what would be locked; writes nothing
   mail.py pin abc123@mail.example.com --apply                    lock it
   mail.py pin abc123@mail.example.com --check                    exit 1 if it is unlocked or missing
@@ -59,7 +56,6 @@ Verbs
            excludes, ( ) groups, "quotes" make a phrase or the literal word "or". A field flag
            is its field's query: --from X is from:(X), and --after D is after:D
   resolve  print the stored .eml path for a message-id; read-only
-  ingest   file a tracked .eml byte-preserved into the store, on the harvest's layout
   pin      lock the stored .eml of each message-id immutable (chflags uchg) so nothing can delete
            it; add-only: --unpin is the only unlock. macOS only
   draft    with message args, build a draft, the exact bytes SES will get, and show it; with ID
@@ -86,10 +82,12 @@ Verbs
            only with --force. Prints the steps at the service that only its console can do.
            A domain not on Forward Email is only added there by --apply; the next dry run shows its DNS
 
+To file an .eml into the store: `wicket ingest --src FILE`. Only wicket writes there.
+
 Exit
   0  done, nothing to do, or printed
   1  changes pending (a dry run), or something wrong found: nothing matched, a message-id not
-     in the store, an unlocked or dangling pin, a file skipped, a recent delivered DMARC
+     in the store, an unlocked or dangling pin, a recent delivered DMARC
      threat or a high-severity DMARC hole, DNS not as the service needs it, a change held
      for --force, or the service not verifying it
   2  refused: a bad argument, a path not given, a missing mail store, a missing sender config,
@@ -100,8 +98,6 @@ Paths: none has a default. Each comes from its flag, else its environment variab
 that needs one that is not given refuses and names both.
   --store DIR       ENINE_MAIL_STORE     the mail store: <account>/messages/YYYY/MM/... and wicket's
                                          <account>/manifest/
-  --identity FILE   ENINE_MAIL_IDENTITY  the owner-address file, {"owner_addresses": [...]}, to
-                                         tell sent mail from received when filing
   --senders FILE    ENINE_MAIL_SENDERS   the sender config (TOML): per domain the SES profile,
                                          region, Bcc, Reply-To, name; --bcc adds to its Bcc,
                                          --reply-to replaces its Reply-To, no flag overrides
@@ -111,7 +107,6 @@ that needs one that is not given refuses and names both.
 
 Which verb needs which
   search, resolve, pin, dmarc    --store
-  ingest                         --store --identity
   draft (no args)                --drafts --sent
   draft ID, send ID, delete      --drafts
   send ID/EDIT --apply, settle   --drafts --sent
@@ -174,42 +169,6 @@ def print_resolve(result):
         print(f"not found: {result['message_id']}", file=sys.stderr)
         return
     print(result["path"])
-
-
-# --- ingest -----------------------------------------------------------------------------
-
-
-def ingest(args, paths):
-    """File each .eml into the store, or with no --apply say where each would go."""
-    paths.need("ingest", "store", "identity")
-    rows = []
-    for src in args.files:
-        if src.is_symlink() or not src.is_file():  # a link would put a link in messages/
-            reason = "a link" if src.is_symlink() else "not a file"
-            rows.append({"src": str(src), "action": "skip", "reason": reason, "relpath": None})
-            continue
-        info = mail_store.ingest(src, store=paths.store, identity=paths.identity,
-                                 move=not args.copy, dry_run=not args.apply)
-        rows.append({"src": str(src), "action": str(info["action"]), "reason": None,
-                     "relpath": str(info["relpath"]),
-                     "subject_differs": info.get("subject_differs")})
-    result = {"dry_run": not args.apply, "files": rows,
-              "skipped": sum(1 for r in rows if r["action"] == "skip")}
-    pending = any(r["action"] == "plan" for r in rows)
-    return result, 1 if result["skipped"] or pending else 0
-
-
-def print_ingest(result):
-    for row in result["files"]:
-        if row["action"] == "skip":
-            print(f"skip ({row['reason']}): {row['src']}", file=sys.stderr)
-            continue
-        print(f"{row['action']:6}  {row['relpath']}  <-  {Path(row['src']).name}")
-        if row.get("subject_differs"):  # a copy rewritten in transit, or a reused Message-ID
-            print(f"        subject differs: this {row['subject_differs']['this']!r}, "
-                  f"held {row['subject_differs']['held']!r}")
-    if any(row["action"] == "plan" for row in result["files"]):
-        print("\nDry run: nothing written. Run again with --apply to file.")
 
 
 # --- pin --------------------------------------------------------------------------------
@@ -635,7 +594,6 @@ def _message_args(p):
 VERB_PATHS = {
     "search": ("store",),
     "resolve": ("store",),
-    "ingest": ("store", "identity"),
     "pin": ("store",),
     "draft": ("senders", "drafts", "sent", "store"),
     "send": ("senders", "drafts", "sent", "store"),
@@ -648,7 +606,6 @@ VERB_PATHS = {
 VERBS = {
     "search": (search, print_search),
     "resolve": (resolve, print_resolve),
-    "ingest": (ingest, print_ingest),
     "pin": (pin, print_pin),
     "draft": (draft, print_draft),
     "send": (send, print_send),
@@ -667,10 +624,6 @@ def parser():
     _search_args(verbs.add_parser("search", help="find stored mail; read-only", description=SEARCH_DESCRIPTION))
     resolve_parser = verbs.add_parser("resolve", help="the stored .eml path for a message-id; read-only")
     resolve_parser.add_argument("message_id", metavar="MESSAGE_ID", help="RFC Message-ID (with or without <>)")
-    ingest_parser = verbs.add_parser("ingest", help="file a tracked .eml into the store (a dry run without --apply)")
-    ingest_parser.add_argument("files", metavar="FILE", nargs="+", type=Path, help=".eml file(s) to file")
-    ingest_parser.add_argument("--copy", action="store_true", help="copy instead of move (keep the source)")
-    ingest_parser.add_argument("--apply", action="store_true", help="file it (without it, print the target path)")
     pin_parser = verbs.add_parser("pin", help="lock stored .eml immutable (a dry run without --apply)")
     pin_parser.add_argument("ids", metavar="MESSAGE_ID", nargs="*", help="the message-ids whose .eml to lock")
     pin_parser.add_argument("--check", action="store_true",

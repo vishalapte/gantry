@@ -14,7 +14,7 @@ import unittest
 import uuid
 from unittest import mock
 
-from test_mail import MailCase, send_module
+from test_mail import MailCase, send_module, stem
 
 SENDERS = """
 [defaults]
@@ -95,7 +95,7 @@ class SendCase(MailCase):
                f"References: {references}\r\nSubject: hi\r\n\r\nbody\r\n").encode()
         folder = self.tmp / "mail" / "acct" / "messages" / "2026" / "10"
         folder.mkdir(parents=True)
-        (folder / f"{send_module.mail_store.message_stem(raw)}.eml").write_bytes(raw)
+        (folder / f"{stem(raw)}.eml").write_bytes(raw)
 
 
 def head_lines(d):

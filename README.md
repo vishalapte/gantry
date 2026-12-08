@@ -14,7 +14,7 @@ What every harness reads lives under `shared/`; what one harness reads lives und
 | [Forward Email](#forward-email) | Create, update, delete and read Forward Email domains and aliases | `shared/skills/qux-forwardemail/` |
 | [Domain setups](#domain-setups) | One run sets a domain's DNS for a mail service (Fastmail, Forward Email) or a website host | `qux-mail-configure/`, `qux-porkbun-eninesites/` |
 | [AWS SES](#aws-ses) | Configure an SES identity and print the records it needs | `shared/skills/qux-aws-ses/` |
-| [Mail](#mail) | Search, resolve, file and pin stored mail; draft and send through SES; rank DMARC reports; set a domain's mail DNS | `shared/skills/qux-mail/`, `shared/skills/qux-mail-dmarc/`, `shared/skills/qux-mail-draft/`, `shared/skills/qux-mail-configure/` |
+| [Mail](#mail) | Search, resolve and pin stored mail; draft and send through SES; rank DMARC reports; set a domain's mail DNS | `shared/skills/qux-mail/`, `shared/skills/qux-mail-dmarc/`, `shared/skills/qux-mail-draft/`, `shared/skills/qux-mail-configure/` |
 | [Hosts and desktops](#hosts-and-desktops) | Create Linux accounts over SSH; size an Omarchy desktop's display | `linux-create-user/`, `omarchy-display-sizing/` |
 | [Commands](#commands) | `/lint` and `/review` | `claude/commands/` |
 
@@ -390,7 +390,6 @@ through SES. It is standard-library Python only.
 |---|---|---|
 | `search` | finds stored mail by `--from --to --cc --bcc --subject --after --before`, or a Gmail-style `--query`, newest first | nothing |
 | `resolve <message-id>` | prints the path of the stored `.eml` for a Message-ID | nothing |
-| `ingest <file.eml>...` | moves a `.eml` into the store byte for byte (`--copy` keeps the source); `exists` when it is already stored under any name | with `--apply` |
 | `pin <message-id>...` | locks each stored `.eml` with the macOS immutable flag; `--check` reports unlocked ones, `--unpin` unlocks | with `--apply` |
 | `draft` | builds a draft, the exact bytes SES will send, and shows it with its ID; `draft ID` with a message adds an edit; with no arguments, lists drafts and sent mail; `/qux-mail-draft` writes one, subject and body included | a draft only |
 | `send ID/EDIT` | shows that edit as it will go; with `--apply`, sends it through `aws sesv2 send-email` | with `--apply` |
@@ -449,20 +448,19 @@ unparseable without hiding the others in the same message.
 
 ### Environment variables
 
-The skill holds no path and no sender. Each of five paths comes from a flag or an environment
+The skill holds no path and no sender. Each of four paths comes from a flag or an environment
 variable, the flag winning. None has a default: a verb that needs one that is not given
 refuses and names both.
 
 | Variable | Flag | Holds | Needed by |
 |---|---|---|---|
-| `ENINE_MAIL_STORE` | `--store DIR` | the mail store | `search`, `resolve`, `ingest`, `pin`, `dmarc`; a reply's threading |
-| `ENINE_MAIL_IDENTITY` | `--identity FILE` | the owner-address file | `ingest`, to tell sent mail from received |
+| `ENINE_MAIL_STORE` | `--store DIR` | the mail store | `search`, `resolve`, `pin`, `dmarc`; a reply's threading |
 | `ENINE_MAIL_SENDERS` | `--senders FILE` | the sender config | `draft` and `send` with message arguments; `qux-aws-ses` |
 | `ENINE_MAIL_DRAFTS` | `--drafts DIR` | the drafts folder | `draft`, `send`, `delete`, `settle` |
 | `ENINE_MAIL_SENT` | `--sent FILE` | the sent log, one JSON line per send | listing drafts, `send --apply`, `settle`; a reply's threading |
 
-`shared/env.json` sets them, so every agent session finds them, and
-`./install --agent NAME` puts the agent's name in place of `<agent>`:
+`shared/env.json` sets them, and `ENINE_MAIL_IDENTITY` ([below](#the-owner-address-file)), so every
+agent session finds them, and `./install --agent NAME` puts the agent's name in place of `<agent>`:
 
     "env": {
       "ENINE_MAIL_STORE": "~/.data/mail",
@@ -478,15 +476,15 @@ refuses and names both.
     <store>/<account>/manifest/<YYYY>.jsonl        optional, one JSON line per message
 
 One file per message, never moved, and no folders (wicket's ADR-MAIL, 2026-11-14). The stem
-is `sha1(Message-ID, Date in UTC, From)[:16]`, so every copy of one message in an account
-lands on one path; `YYYY/MM` is its `Date:` header, else its topmost `Received:`, else the
-time the source file was written (wicket uses the provider's arrival time there). When an
+and the month are wicket's to choose, and only wicket writes there: `wicket ingest --src FILE`
+files an `.eml`, and `/qux-mail` runs it when asked to file one. When an
 account has a manifest, keyed by Message-ID, `resolve`, `pin` and subject searches answer
 from it (its rows name each file by `stem`) instead of opening every file.
 
 ### The owner-address file
 
-JSON listing your own addresses, matched exactly and never by domain:
+JSON listing your own addresses. No verb here reads it; `ENINE_MAIL_IDENTITY` names it for other
+programs that need to tell your mail from other people's:
 
     {"owner_addresses": ["alice@example.com", "alice@example.org"]}
 
