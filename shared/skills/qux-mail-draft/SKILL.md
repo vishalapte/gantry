@@ -6,7 +6,7 @@ description: >
   --from me@example.org --to alice@example.com" with what the message is for. Task mail (a
   claim, a cancellation, a refund, a setup) gets the subject "<reference>: <VERB> ..." and
   the ask first in the body. A recipient with a person record gets a message fitted to what
-  the record states. Writes a draft, never sends one; sending is "/qux-mail send N".
+  the record states. Writes a draft, never sends one; sending is "/qux-mail send".
   Use for "draft an email", "write a mail to <someone>", "reply to message <id>", or
   "prepare a message from <address>".
 ---

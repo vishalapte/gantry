@@ -6,11 +6,11 @@ description: >
   given message-ids so nothing can delete them, draft a message, send a draft through AWS
   SES, read and rank every DMARC report in the store, and set a domain's DNS for a mail
   service (fastmail, forwardemail) to send, receive or both, from a prompt such as "/qux-mail search --from alice@example.com",
-  "/qux-mail draft" or "/qux-mail send 3". A bare /qux-mail shows the help and asks for
+  "/qux-mail draft" or "/qux-mail send" with what the draft is. A bare /qux-mail shows the help and asks for
   the verb. Writes dry-run first, and nothing is sent until the owner approves the draft
-  number that was shown. Every path comes from the consumer (a flag or an ENINE_MAIL_*
+  that was shown. Every path comes from the consumer (a flag or an ENINE_MAIL_*
   variable); it refuses when one is unset. Use for "find the mail from <someone>", "where is
-  message <id>", "file this .eml", "pin these messages", "draft an email", "send draft <N>",
+  message <id>", "file this .eml", "pin these messages", "draft an email", "send the draft to <someone>",
   or "set up <domain> for fastmail".
 ---
 
@@ -26,8 +26,10 @@ arguments it prints its help, with examples.
 | `resolve <message-id>` | prints the stored .eml's path | nothing |
 | `ingest <file.eml>...` | files a tracked .eml into the store on the harvest's layout; moves it, or keeps it with `--copy` | with `--apply` |
 | `pin <message-id>...` | locks each id's stored .eml immutable; `--check` reports any unlocked or missing; `--unpin <id>...` unlocks | with `--apply` |
-| `draft` | with message args, builds draft N, the exact bytes SES will get, and shows it; with none, lists drafts and sent lines; with N, shows draft N | a draft, never a send |
-| `send N` | shows draft N as it will go; `send N --apply` sends it through SES | with `--apply` |
+| `draft` | with message args, builds a draft, the exact bytes SES will get, and shows it; with an ID and message args, adds an edit to that draft; with none, lists drafts and sent lines; with an ID or `ID/EDIT`, shows it | a draft, never a send |
+| `send ID/EDIT` | shows that edit as it will go; with `--apply` sends it through SES, when it is the draft's newest | with `--apply` |
+| `delete ID` | removes a draft and every edit | with `--apply` |
+| `settle ID` | clears a draft whose send was cut off: `--not-sent`, or `--message-id` of its Bcc copy | with `--apply` |
 | `dmarc` | reads every DMARC report in the store and ranks threats, then holes, then statistics; `--domain --after --before --days` | nothing |
 | `configure <domain> --service S` | sets the domain's DNS for a mail service: `--send` its sending records, `--receive` its MX; with neither, a report | DNS, with `--send`/`--receive` and `--apply` |
 
@@ -41,8 +43,8 @@ each one, and the skill uses only what it is given.
 | the mail store | `--store DIR` | `ENINE_MAIL_STORE` | `search`, `resolve`, `ingest`, `pin`, `dmarc`; a reply's threading |
 | the owner-address file | `--identity FILE` | `ENINE_MAIL_IDENTITY` | `ingest` |
 | the sender config | `--senders FILE` | `ENINE_MAIL_SENDERS` | building a draft |
-| the drafts folder | `--drafts DIR` | `ENINE_MAIL_DRAFTS` | `draft`, `send` |
-| the sent log | `--sent FILE` | `ENINE_MAIL_SENT` | `draft` with no args, `send N --apply`; a reply's threading |
+| the drafts folder | `--drafts DIR` | `ENINE_MAIL_DRAFTS` | `draft`, `send`, `delete`, `settle` |
+| the sent log | `--sent FILE` | `ENINE_MAIL_SENT` | `draft` with no args, `send --apply`, `settle`; a reply's threading |
 
 1. Expect the variables to be set by the consumer's install, in the environment Claude Code runs in.
 2. IF the prompt names a path, THEN pass it as the flag; a flag wins over its variable.
@@ -56,7 +58,7 @@ them. A path guessed wrong reads or writes someone else's mail, so a missing one
 
 1. IF the prompt gives no arguments, THEN run `mail.py` and show its output as the help.
 2. IF the prompt names no verb, THEN ask with AskUserQuestion: `search`, `draft`, `send`, `resolve`.
-3. Say in that question that Other takes `ingest`, `pin`, `dmarc` or `configure`.
+3. Say in that question that Other takes `delete`, `settle`, `ingest`, `pin`, `dmarc` or `configure`.
 4. Do not mark any option "(Recommended)".
 
 **Why:** AskUserQuestion holds four options, so the verbs the owner uses least go under Other.
@@ -131,6 +133,8 @@ deleted until it is unpinned. Invoking the skill does not approve rows the owner
 5. Pass that file as `--body <file>`.
 6. IF the message replies to one, THEN pass `--in-reply-to <message-id>`.
 7. Run `mail.py draft` with the message args, and show the owner the whole draft it prints.
+8. IF the owner wants a draft changed, THEN run `mail.py draft <ID>` with every message arg again, the changed ones included.
+9. Do not edit a draft's files by hand.
 
 **Why:** the draft is the exact bytes SES will get, so the owner reviews what will go, not a
 summary. The SES profile, region and sender name come only from the sender config, and no flag
@@ -138,21 +142,45 @@ overrides them. `--bcc` adds a Bcc to the config's, and `--reply-to` replaces it
 
 ## Send
 
-1. IF the prompt gives message args and no draft number, THEN run `mail.py send` with them.
-2. That drafts the message and shows the new draft N as a dry run; it sends nothing.
-3. IF the prompt gives a draft number, THEN run `mail.py send N`, which shows it and sends nothing.
-4. Show the owner the whole draft: the SES destinations, Bcc included, the headers and the text.
-5. Ask the owner with AskUserQuestion, in the same turn: "Send draft N" or "Do not send".
-6. IF the owner chooses "Send draft N", THEN run `mail.py send N --apply`.
-7. Never pass `--apply` with a draft number the owner has not seen and approved in this session.
-8. IF the owner chooses anything else, THEN stop; the draft stays for later.
-9. After `--apply`, paste the final output and the exit code.
-10. IF the refusal says the draft is marked `sending`, THEN report it to the owner and stop.
-11. Do not change a draft's state by hand; an earlier send may have gone.
+1. IF the prompt gives message args and no draft, THEN run `mail.py send` with them.
+2. That drafts the message and shows the new draft as a dry run; it sends nothing.
+3. IF the prompt names a draft by its recipient or subject, THEN run `mail.py draft` and find its ID.
+4. IF more than one draft fits, THEN ask the owner which one.
+5. Run `mail.py send <ID>`, which shows the newest edit and its `ID/EDIT`, and sends nothing.
+6. Show the owner the whole draft: the SES destinations, Bcc included, the headers and the text.
+7. Ask the owner with AskUserQuestion, in the same turn: "Send it" or "Do not send". Name the recipient and the subject.
+8. IF the owner chooses "Send it", THEN run `mail.py send <ID/EDIT> --apply` with the `ID/EDIT` that was shown.
+9. Never pass `--apply` with an `ID/EDIT` the owner has not seen and approved in this session.
+10. IF the refusal says an edit is newer, THEN start again at step 5; the approval was for the older text.
+11. IF the owner chooses anything else, THEN stop; the draft stays for later.
+12. After `--apply`, paste the final output and the exit code.
+13. IF the refusal says the draft is marked `sending`, THEN follow "Settle".
 
-**Why:** a sent mail cannot be taken back. `--apply` takes only a draft number, so what goes
-out is the draft the owner was shown. The draft is marked `sending` before SES is called, so
-a retry after a crash cannot send it twice; the owner checks for its Bcc copy first.
+**Why:** a sent mail cannot be taken back. An ID is never used twice and `--apply` takes only the
+newest edit, so what goes out is the text the owner was shown. The draft is marked `sending`
+before SES is called, so a retry after a crash cannot send it twice.
+
+## Delete
+
+1. Run `mail.py delete <ID>`, which shows the draft and deletes nothing.
+2. Ask the owner with AskUserQuestion: "Delete it" or "Keep it". Name the recipient and the subject.
+3. IF the owner chooses "Delete it", THEN run it again with `--apply`.
+
+**Why:** there is no other copy of a draft.
+
+## Settle
+
+A draft stays marked `sending` when its send was cut off, so it may or may not have gone.
+
+1. Look for its Bcc copy with `mail.py search`, by the draft's subject and recipient.
+2. Tell the owner what you found. A copy not in the store yet does not show that it never went.
+3. Ask the owner with AskUserQuestion: "It went", "It did not go" or "Leave it".
+4. IF it went, THEN run `mail.py settle <ID> --message-id <the copy's Message-ID>`.
+5. IF it did not go, THEN run `mail.py settle <ID> --not-sent`.
+6. Show the owner the dry run, then run it again with `--apply`.
+7. Never settle a draft on your own reading of the store.
+
+**Why:** `--not-sent` makes the draft sendable again, so a wrong answer sends the mail twice.
 
 ## Configure
 

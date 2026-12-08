@@ -9,10 +9,12 @@ Usage
   mail.py ingest <file.eml>... [--copy] [--apply]
   mail.py pin <message-id>... [--check | --apply]
   mail.py pin --unpin <message-id>... [--apply]
-  mail.py draft [N] [--from A --to A --subject S --body FILE] [--cc A] [--bcc A] [--reply-to A]
+  mail.py draft [ID] [--from A --to A --subject S --body FILE] [--cc A] [--bcc A] [--reply-to A]
                 [--attach FILE] [--in-reply-to MSGID]
-  mail.py send N [--apply]
+  mail.py send ID/EDIT [--apply]
   mail.py send --from A --to A --subject S --body FILE [...]
+  mail.py delete ID [--apply]
+  mail.py settle ID (--not-sent | --message-id MSGID) [--apply]
   mail.py dmarc [--domain D] [--after D] [--before D] [--days N] [--account MAILBOX]
   mail.py configure <domain> --service S [--dns-provider P] [--send] [--receive] [--apply]
                     [--force] [--dns-account NAME] [--plan P] [--catchall C]
@@ -31,11 +33,16 @@ Examples
   mail.py pin abc123@mail.example.com --check                    exit 1 if it is unlocked or missing
   mail.py pin --unpin abc123@mail.example.com --apply            unlock it
   mail.py draft --from alice@example.org --to bob@example.net --subject Hi --body body.txt
-                                                                 build draft N and show it
+                                                                 build a draft and show it, with its ID
   mail.py draft                                                  the drafts, and the mail sent
-  mail.py draft 3                                                draft 3 as it will go
-  mail.py send 3                                                 draft 3 as it will go; sends nothing
-  mail.py send 3 --apply                                         send draft 3 through SES
+  mail.py draft 01a25371-1c3a-7715-8c45-9ed7cd34400a             that draft's newest edit as it will go
+  mail.py draft 01a25371-1c3a-7715-8c45-9ed7cd34400a --from alice@example.org --to bob@example.net
+                --subject Hi --body new.txt                      add an edit to it, the whole message
+  mail.py send 01a25371-1c3a-7715-8c45-9ed7cd34400a/2            edit 2 as it will go; sends nothing
+  mail.py send 01a25371-1c3a-7715-8c45-9ed7cd34400a/2 --apply    send edit 2 through SES
+  mail.py delete 01a25371-1c3a-7715-8c45-9ed7cd34400a --apply    remove the draft and every edit
+  mail.py settle 01a25371-1c3a-7715-8c45-9ed7cd34400a --not-sent --apply
+                                                                 its send was cut off and never went
   mail.py dmarc                                                  every DMARC report: threats first
   mail.py dmarc --domain example.org --after 2026-01-01          one domain's reports since January
   mail.py configure example.org --service fastmail               report: what sending and receiving need
@@ -55,11 +62,15 @@ Verbs
   ingest   file a tracked .eml byte-preserved into the store, on the harvest's layout
   pin      lock the stored .eml of each message-id immutable (chflags uchg) so nothing can delete
            it; add-only: --unpin is the only unlock. macOS only
-  draft    with message args, build draft N, the exact bytes SES will get, and show it; with
-           none, list the drafts and the sent lines; with N, show draft N. Never sends
-  send     with N, show draft N as it will go; with N --apply, send it through SES. With message
-           args and no N, run draft first, then show the new draft. --apply takes only a draft
-           number, so what goes out is the draft that was shown
+  draft    with message args, build a draft, the exact bytes SES will get, and show it; with ID
+           and message args, add an edit to that draft; with none, list the drafts and the sent
+           lines; with ID or ID/EDIT, show it. Never sends. An ID is never used twice
+  send     with ID/EDIT, show that edit as it will go; with --apply, send it through SES. --apply
+           takes only ID/EDIT and only the draft's newest edit, so what goes out is what was
+           shown. With message args and no ID, run draft first, then show the new draft
+  delete   remove a draft and every edit; one marked sending is settled first
+  settle   clear a draft marked sending, whose send was cut off: --not-sent makes it a draft
+           again; --message-id, from its Bcc copy, records it in the sent log and removes it
   dmarc    read the DMARC reports in the store, the mail sent to dmarc@ or dmarc+<tag>@ that the
            receiving server saw DKIM-signed by its From domain
            (aggregate XML zipped, gzipped or bare; RFC 6591 failure reports), and rank them: threats (failed DMARC and
@@ -95,15 +106,15 @@ that needs one that is not given refuses and names both.
                                          region, Bcc, Reply-To, name; --bcc adds to its Bcc,
                                          --reply-to replaces its Reply-To, no flag overrides
                                          the rest
-  --drafts DIR      ENINE_MAIL_DRAFTS    the drafts folder: N.eml and N.json
+  --drafts DIR      ENINE_MAIL_DRAFTS    the drafts folder: <ID>/<EDIT>.eml and .json
   --sent FILE       ENINE_MAIL_SENT      the sent log, one JSON line per message sent
 
 Which verb needs which
   search, resolve, pin, dmarc    --store
   ingest                         --store --identity
   draft (no args)                --drafts --sent
-  draft N, send N                --drafts
-  send N --apply                 --drafts --sent
+  draft ID, send ID, delete      --drafts
+  send ID/EDIT --apply, settle   --drafts --sent
   draft or send with message     --senders --drafts, and --sent --store with --in-reply-to
   args                           (a reply is threaded from the sent log, then the store)
   configure                      none: the credentials of the DNS provider and the service
@@ -301,13 +312,13 @@ def print_pin(result):
 # --- draft, send ------------------------------------------------------------------------
 
 
-def _built(verb, args, paths):
-    """Build a draft from the message args. A reply (--in-reply-to) is threaded from the sent
-    log and then the store, so it needs both."""
+def _built(verb, args, paths, draft_id=None):
+    """Build a draft, or an edit of `draft_id`, from the message args. A reply (--in-reply-to) is
+    threaded from the sent log and then the store, so it needs both."""
     reply = ("sent", "store") if args.in_reply_to else ()
     paths.need(verb, "senders", "drafts", *reply)
     return mail_send.build(senders=paths.senders, drafts=paths.drafts, sent=paths.sent,
-                           store=paths.store, **_message(args))
+                           store=paths.store, draft_id=draft_id, **_message(args))
 
 
 def _message(args):
@@ -323,41 +334,68 @@ def _building(args):
 
 
 def draft(args, paths):
-    """Build draft N from message args, list the drafts and sent lines, or show draft N."""
-    if args.number is None:
+    """Build a draft or an edit of one from message args, list the drafts and sent lines, or show one."""
+    if args.ref is None:
         if _building(args):
             return {"mode": "build", "drafts": [_built("draft", args, paths)], "sent": []}, 0
         drafts, sent = paths.need("draft", "drafts", "sent").drafts, paths.sent
-        return {"mode": "list", "drafts": [mail_send.draft(drafts, n) for n in reversed(mail_send.numbers(drafts))],
+        return {"mode": "list", "drafts": [mail_send.draft(drafts, i) for i in reversed(mail_send.ids(drafts))],
                 "sent": list(reversed(mail_send.sent_lines(sent)))}, 0
     if _building(args):
-        raise Refusal(f"draft {args.number} is already built; a number takes no message args")
-    drafts = paths.need("draft", "drafts").drafts
-    shown = mail_send.draft(drafts, args.number)
+        return {"mode": "build", "drafts": [_built("draft", args, paths, _whole(args.ref, "an edit"))], "sent": []}, 0
+    draft_id, edit = mail_send.parse_ref(args.ref)
+    shown = mail_send.draft(paths.need("draft", "drafts").drafts, draft_id, edit)
     return {"mode": "show", "drafts": [shown], "sent": []}, 1 if shown["problem"] else 0
 
 
+def _whole(ref, what):
+    """The ID in `ref`; a refusal when it names one edit, because `what` is for the whole draft."""
+    draft_id, edit = mail_send.parse_ref(ref)
+    if edit is not None:
+        raise Refusal(f"{what} is for the whole draft: give {draft_id}, without /{edit}")
+    return draft_id
+
+
 def send(args, paths):
-    """Show draft N as it will go, send it with --apply, or draft from message args and show it."""
-    if args.number is None:
+    """Show an edit as it will go, send it with --apply, or draft from message args and show it."""
+    if args.ref is None:
         if args.apply:
-            raise Refusal(f"--apply needs a draft number, so what goes is what was shown: {COMMAND} send N --apply")
+            raise Refusal(f"--apply needs ID/EDIT, so what goes is what was shown: {COMMAND} send ID/EDIT --apply")
         if not _building(args):
-            raise Refusal(f"send needs a draft number, or message args to draft one; {COMMAND} draft lists the drafts")
+            raise Refusal(f"send needs a draft, or message args to draft one; {COMMAND} draft lists the drafts")
         return {"mode": "dry-run", "drafts": [_built("send", args, paths)], "sent": []}, 1
+    draft_id, edit = mail_send.parse_ref(args.ref)
     if _building(args):
-        raise Refusal(f"draft {args.number} is already built; a number takes no message args")
+        raise Refusal(f"send takes no message args with a draft; {COMMAND} draft {draft_id} adds an edit")
     if args.apply:
+        if edit is None:
+            raise Refusal(f"--apply needs the edit too, so what goes is what was shown: {COMMAND} send {draft_id} "
+                          "shows the newest")
         paths.need("send --apply", "drafts", "sent")
-        return {"mode": "apply", "drafts": [], "sent": [mail_send.apply(paths.drafts, args.number, paths.sent)]}, 0
-    drafts = paths.need("send", "drafts").drafts
-    shown = mail_send.draft(drafts, args.number)
+        line = mail_send.apply(paths.drafts, draft_id, edit, paths.sent)
+        return {"mode": "apply", "drafts": [], "sent": [line]}, 0
+    shown = mail_send.draft(paths.need("send", "drafts").drafts, draft_id, edit)
     return {"mode": "dry-run", "drafts": [shown], "sent": []}, 2 if shown["problem"] else 1
+
+
+def delete(args, paths):
+    """Remove a draft and every edit with --apply; without it, show what would go."""
+    drafts = paths.need("delete", "drafts").drafts
+    shown = mail_send.delete(drafts, _whole(args.ref, "delete"), args.apply)
+    return {"mode": "apply" if args.apply else "dry-run", "drafts": [shown]}, 0 if args.apply else 1
+
+
+def settle(args, paths):
+    """Clear a draft left `sending`: a draft again, or recorded as sent and removed."""
+    paths.need("settle", "drafts", "sent")
+    shown, line = mail_send.settle(paths.drafts, _whole(args.ref, "settle"), args.message_id, paths.sent, args.apply)
+    return {"mode": "apply" if args.apply else "dry-run", "drafts": [shown],
+            "sent": [line] if line else []}, 0 if args.apply else 1
 
 
 def _print_draft(d):
     """One draft in full: where it goes, then its headers and text exactly as stored."""
-    print(f"draft {d['number']} ({d['state']})  {d['path']}")
+    print(f"draft {d['ref']} ({d['state']})  {d['path']}")
     print(f"  SES:  profile {d['profile']}, region {d['region']}")
     print(f"  from: {d['from']}")
     for field in ("to", "cc", "bcc"):
@@ -376,15 +414,15 @@ def print_draft(result):
         for d in result["drafts"]:
             _print_draft(d)
             if d["problem"]:
-                print(f"\nWill not send draft {d['number']}: {d['problem']}")
+                print(f"\nWill not send draft {d['ref']}: {d['problem']}")
             else:
-                print(f"\nsend it with: {COMMAND} send {d['number']} --apply")
+                print(f"\nsend it with: {COMMAND} send {d['ref']} --apply")
         return
     if not result["drafts"] and not result["sent"]:
         print("no drafts and nothing sent")
         return
     for d in result["drafts"]:
-        print(f"draft {d['number']:<3} {d['state']:7}  {d['subject']}  -> {', '.join(d['to'])}")
+        print(f"draft {d['ref']}  {d['state']:7}  {d['subject']}  -> {', '.join(d['to'])}")
         if d["problem"]:
             print(f"          will not send: {d['problem']}")
     for line in result["sent"]:
@@ -400,9 +438,30 @@ def print_send(result):
     for d in result["drafts"]:
         _print_draft(d)
         if d["problem"]:
-            print(f"\nWill not send draft {d['number']}: {d['problem']}")
+            print(f"\nWill not send draft {d['ref']}: {d['problem']}")
         else:
-            print(f"\nDry run: nothing sent. Send draft {d['number']} with: {COMMAND} send {d['number']} --apply")
+            print(f"\nDry run: nothing sent. Send it with: {COMMAND} send {d['ref']} --apply")
+
+
+
+def print_delete(result):
+    (d,) = result["drafts"]
+    done = result["mode"] == "apply"
+    print(f"{'deleted' if done else 'would delete'}  draft {d['id']}, edits included  "
+          f"{d['subject']}  -> {', '.join(d['to'])}")
+    if not done:
+        print("\nDry run: nothing deleted. Run again with --apply to delete it.")
+
+
+def print_settle(result):
+    (d,) = result["drafts"]
+    done = result["mode"] == "apply"
+    what = (f"recorded as sent, {result['sent'][0]['message_id']}, and the draft removed" if result["sent"]
+            else "not sent; a draft again")
+    print(f"{'settled' if done else 'would settle'}  draft {d['ref']}  {d['subject']}  -> {', '.join(d['to'])}")
+    print(f"  {what}")
+    if not done:
+        print("\nDry run: nothing written. Run again with --apply to settle it.")
 
 
 # --- dmarc ------------------------------------------------------------------------------
@@ -580,6 +639,8 @@ VERB_PATHS = {
     "pin": ("store",),
     "draft": ("senders", "drafts", "sent", "store"),
     "send": ("senders", "drafts", "sent", "store"),
+    "delete": ("drafts",),
+    "settle": ("drafts", "sent"),
     "dmarc": ("store",),
     "configure": (),
 }
@@ -591,6 +652,8 @@ VERBS = {
     "pin": (pin, print_pin),
     "draft": (draft, print_draft),
     "send": (send, print_send),
+    "delete": (delete, print_delete),
+    "settle": (settle, print_settle),
     "dmarc": (dmarc, print_dmarc),
     "configure": (mail_configure.compute, mail_configure.render),
 }
@@ -616,12 +679,24 @@ def parser():
                             help="unlock (chflags nouchg) these message-ids' .eml instead")
     pin_parser.add_argument("--apply", action="store_true", help="lock, or with --unpin unlock (without it, a dry run)")
     draft_parser = verbs.add_parser("draft", help="build, list or show the drafts; never sends")
-    draft_parser.add_argument("number", metavar="N", type=int, nargs="?", help="a draft number to show")
+    draft_parser.add_argument("ref", metavar="ID", nargs="?",
+                              help="the draft to show (ID or ID/EDIT), or with message args to add an edit to (ID)")
     _message_args(draft_parser)
-    send_parser = verbs.add_parser("send", help="show draft N as it will go; send it with --apply")
-    send_parser.add_argument("number", metavar="N", type=int, nargs="?", help="the draft number to send")
+    send_parser = verbs.add_parser("send", help="show a draft as it will go; send it with --apply")
+    send_parser.add_argument("ref", metavar="ID/EDIT", nargs="?", help="the edit to send, the draft's newest")
     _message_args(send_parser)
-    send_parser.add_argument("--apply", action="store_true", help="send draft N through SES (without it, show it)")
+    send_parser.add_argument("--apply", action="store_true", help="send ID/EDIT through SES (without it, show it)")
+    delete_parser = verbs.add_parser("delete", help="remove a draft and every edit (a dry run without --apply)")
+    delete_parser.add_argument("ref", metavar="ID", help="the draft to remove")
+    delete_parser.add_argument("--apply", action="store_true", help="remove it (without it, show what would go)")
+    settle_parser = verbs.add_parser(
+        "settle", help="clear a draft whose send was cut off (a dry run without --apply)")
+    settle_parser.add_argument("ref", metavar="ID", help="the draft marked sending")
+    outcome = settle_parser.add_mutually_exclusive_group(required=True)
+    outcome.add_argument("--not-sent", action="store_true", help="it never went: make it a draft again")
+    outcome.add_argument("--message-id", metavar="MSGID",
+                         help="it went: the Message-ID of its Bcc copy; record it as sent and remove the draft")
+    settle_parser.add_argument("--apply", action="store_true", help="settle it (without it, show what would change)")
     _dmarc_args(verbs.add_parser("dmarc", help="read and rank every DMARC report in the store; read-only"))
     mail_configure.add_arguments(verbs.add_parser(
         "configure", help="set a domain's DNS for a mail service (a report without --send or --receive)"))

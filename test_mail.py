@@ -203,7 +203,8 @@ class PathsFromTheConsumer(MailCase):
             mail.parser().parse_args(["search", "--subject", "x", "--senders", "f"])
 
     def test_each_verb_needs_only_its_own_paths(self):
-        self.run_cli("draft", *self.message)  # draft 1, with every path set
+        self.run_cli("draft", *self.message)  # a draft, with every path set
+        (draft_id,) = send_module.ids(self.drafts)
         src = self.tmp / "m.eml"
         src.write_bytes(eml(OWNER, "bob@example.org"))
         cases = [
@@ -211,8 +212,9 @@ class PathsFromTheConsumer(MailCase):
             (("resolve", MSGID), ("store",)),
             (("ingest", str(src)), ("store", "identity")),
             (("draft",), ("drafts", "sent")),
-            (("draft", "1"), ("drafts",)),
-            (("send", "1"), ("drafts",)),
+            (("draft", draft_id), ("drafts",)),
+            (("send", draft_id), ("drafts",)),
+            (("delete", draft_id), ("drafts",)),
             (("draft", *self.message), ("senders", "drafts")),
             (("send", *self.message), ("senders", "drafts")),
             (("draft", *self.message, "--in-reply-to", "p@example.net"), ("senders", "drafts", "sent", "store")),
@@ -232,10 +234,12 @@ class PathsFromTheConsumer(MailCase):
 
     def test_send_apply_needs_the_drafts_and_the_sent_log(self):
         self.run_cli("draft", *self.message)
-        with self.only("drafts"):
-            code, _, err = self.run_cli("send", "1", "--apply")
-        self.assertEqual(code, 2)
-        self.assertIn("--sent FILE or set ENINE_MAIL_SENT", err)
+        (draft_id,) = send_module.ids(self.drafts)
+        for argv in (("send", f"{draft_id}/1", "--apply"), ("settle", draft_id, "--not-sent")):
+            with self.only("drafts"):
+                code, _, err = self.run_cli(*argv)
+            self.assertEqual(code, 2)
+            self.assertIn("--sent FILE or set ENINE_MAIL_SENT", err)
 
 
 class Store(MailCase):
@@ -862,7 +866,8 @@ class CommandLine(MailCase):
             self.assertIn(f"mail.py {verb}", out)
 
     def test_every_verb_takes_json(self):
-        required = {"resolve": ["x"], "ingest": ["x"], "configure": ["example.com", "--service", "fastmail"]}
+        required = {"resolve": ["x"], "ingest": ["x"], "configure": ["example.com", "--service", "fastmail"],
+                    "delete": ["x"], "settle": ["x", "--not-sent"]}
         for verb in mail.VERBS:
             argv = [verb, *required.get(verb, [])]
             self.assertTrue(mail.parser().parse_args([*argv, "--json"]).json, verb)

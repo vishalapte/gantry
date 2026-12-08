@@ -11,6 +11,7 @@ import re
 import stat
 import subprocess
 import unittest
+import uuid
 from unittest import mock
 
 from test_mail import MailCase, send_module
@@ -64,6 +65,27 @@ class SendCase(MailCase):
         args.update(overrides)
         return send_module.build(senders=self.senders, drafts=self.drafts, sent=self.sent, store=self.root, **args)
 
+    def path(self, d, suffix):
+        """The file of the edit `d`: its .eml or its .json."""
+        return self.drafts / d["id"] / f"{d['edit']}{suffix}"
+
+    def change(self, d, field, value):
+        """Set one field of an edit's sidecar, as a hand edit would."""
+        meta = json.loads(self.path(d, ".json").read_text(encoding="utf-8"))
+        meta[field] = value
+        self.path(d, ".json").write_text(json.dumps(meta), encoding="utf-8")
+
+    def state(self, d):
+        return send_module.draft(self.drafts, d["id"])["state"]
+
+    def stuck(self, **overrides):
+        """A draft left `sending`: aws exited 0 and printed no MessageId."""
+        d = self.build(**overrides)
+        with mock.patch.dict(self.ses, stdout="not json"):
+            self.assertEqual(self.run_cli("send", d["ref"], "--apply")[0], 2)
+        self.assertEqual(self.state(d), "sending")
+        return d
+
     def message_argv(self, *extra):
         return ["--from", "desk@example.org", "--to", "bob@example.net", "--subject", "S",
                 "--body", str(self.body), *extra]
@@ -81,19 +103,19 @@ def head_lines(d):
 
 
 class Build(SendCase):
-    def test_build_writes_draft_1_private_with_bcc_only_in_destinations(self):
+    def test_build_writes_edit_1_private_with_bcc_only_in_destinations(self):
         d = self.build()
         head = head_lines(d)
-        self.assertEqual((d["number"], d["state"]), (1, "draft"))
+        self.assertEqual((d["ref"], d["state"]), (f"{d['id']}/1", "draft"))
         self.assertEqual(d["bcc"], ["owner@example.org"])
         self.assertNotIn("Bcc", head)
         self.assertNotIn("Message-ID", head)
         self.assertEqual(head["Reply-To"], "owner@example.org")
         self.assertEqual((d["profile"], d["region"]), ("ses-test", "us-east-1"))
         self.assertEqual(d["text"], "Hello.\n")
-        for path in (self.drafts / "1.eml", self.drafts / "1.json"):
+        for path in (self.path(d, ".eml"), self.path(d, ".json")):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        for folder in (self.drafts, self.drafts.parent):
+        for folder in (self.drafts / d["id"], self.drafts, self.drafts.parent):
             self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
         self.assertFalse((self.tmp / "mail").exists())
 
@@ -182,7 +204,7 @@ class Build(SendCase):
             path.write_bytes(b"%PDF-1.4\n")
             d = self.build(attach=[path])
             self.assertEqual(d["attachments"], ["report.pdf"], repr(brk))
-            raw = (self.drafts / f"{d['number']}.eml").read_bytes()
+            raw = self.path(d, ".eml").read_bytes()
             self.assertIn(b'Content-Type: application/pdf', raw)
             self.assertIn(b'filename="report.pdf"', raw)
             path.unlink()
@@ -232,51 +254,44 @@ class AddressSources(SendCase):
                      f"sender config {self.senders}: name 'Desk\\r\\nBcc: eve@example.net': holds a line break")
         self.assertFalse(self.drafts.exists())
 
-    def assertWillNotSend(self, starts, why):
-        """Draft 1 holds a bad address: shown with the problem (exit 1), not sent (exit 2)."""
-        code, out, _ = self.run_cli("draft", "1")
+    def assertWillNotSend(self, d, starts, why):
+        """`d` holds a bad address: shown with the problem (exit 1), not sent (exit 2)."""
+        ref = d["ref"]
+        code, out, _ = self.run_cli("draft", ref)
         self.assertEqual(code, 1)
-        self.assertIn("draft 1 (draft)", out)
-        self.assertIn(f"Will not send draft 1: {starts}", out)
+        self.assertIn(f"draft {ref} (draft)", out)
+        self.assertIn(f"Will not send draft {ref}: {starts}", out)
         self.assertIn(why, out)
-        self.assertEqual(self.run_cli("send", "1")[0], 2)
-        self.refused(("send", "1", "--apply"), f"will not send draft 1: {starts}")
-        self.assertEqual(json.loads((self.drafts / "1.json").read_text(encoding="utf-8"))["state"], "draft")
+        self.assertEqual(self.run_cli("send", ref)[0], 2)
+        self.refused(("send", ref, "--apply"), f"will not send draft {ref}: {starts}")
+        self.assertEqual(self.state(d), "draft")
         self.assertEqual(self.calls, [])
 
     def test_a_saved_drafts_sidecar(self):
-        meta_path = self.drafts / "1.json"
         for field, value, why in (("bcc", ["eve@example.net\r\nX: 1"], "holds a line break"),
                                   ("to", ["bob"], "not an address"), ("cc", None, "not an address"),
                                   ("from", "desk@example.org, eve@example.org", "more than one address")):
-            self.build()
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            meta[field] = value
-            meta_path.write_text(json.dumps(meta), encoding="utf-8")
-            self.assertWillNotSend(f"draft 1 {meta_path}: {field} ", why)
-            for path in (meta_path, self.drafts / "1.eml"):
-                path.unlink()
+            d = self.build()
+            self.change(d, field, value)
+            self.assertWillNotSend(d, f"{self.path(d, '.json')}: {field} ", why)
 
     def test_a_saved_drafts_headers(self):
-        eml_path = self.drafts / "1.eml"
         for old, new, header in ((b"To: Bob Baker <bob@example.net>", b"To: bob", "To"),
                                  (b"From: Mail Desk <desk@example.org>", b"From: desk", "From"),
                                  (b"Reply-To: owner@example.org", b"Reply-To: nobody", "Reply-To")):
-            self.build()
+            d = self.build()
+            eml_path = self.path(d, ".eml")
             raw = eml_path.read_bytes()
             self.assertIn(old, raw)
             eml_path.write_bytes(raw.replace(old, new))
-            self.assertWillNotSend(f"draft 1 {eml_path}: {header} ", "not an address")
-            for path in (self.drafts / "1.json", eml_path):
-                path.unlink()
-
+            self.assertWillNotSend(d, f"{eml_path}: {header} ", "not an address")
 
     def test_good_addresses_from_every_source_still_send(self):
         self.with_defaults("bcc", "Archive <archive@{domain}>")
         d = self.build(to=['"Baker, Bob" <bob@example.net>'], cc=["Carol <carol@example.net>, dan@example.net"])
         self.assertEqual(d["bcc"], ["archive@example.org"])
-        self.assertEqual(self.run_cli("send", "1")[0], 1)
-        self.assertEqual(self.run_cli("send", "1", "--apply")[0], 0)
+        self.assertEqual(self.run_cli("send", d["ref"])[0], 1)
+        self.assertEqual(self.run_cli("send", d["ref"], "--apply")[0], 0)
         self.assertEqual(self.calls[0]["request"]["Destination"]["BccAddresses"], ["archive@example.org"])
 
 
@@ -285,57 +300,50 @@ class BadSavedDraft(SendCase):
 
     def setUp(self):
         super().setUp()
-        self.build(subject="good")
-        self.build(subject="bad")
-        self.meta_path = self.drafts / "2.json"
-        meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
-        meta["bcc"] = ["eve@example.net\r\nX: 1"]
-        self.meta_path.write_text(json.dumps(meta), encoding="utf-8")
-        self.why = f"draft 2 {self.meta_path}: bcc 'eve@example.net\\r\\nX: 1': holds a line break"
+        self.good, self.bad = self.build(subject="good"), self.build(subject="bad")
+        self.change(self.bad, "bcc", ["eve@example.net\r\nX: 1"])
+        self.why = f"{self.path(self.bad, '.json')}: bcc 'eve@example.net\\r\\nX: 1': holds a line break"
 
     def test_the_list_shows_every_draft_and_marks_the_bad_one(self):
         code, out, err = self.run_cli("draft")
         self.assertEqual((code, err), (0, ""))
         lines = out.splitlines()
-        self.assertTrue(lines[0].startswith("draft 2") and "bad" in lines[0], out)
+        self.assertTrue(lines[0].startswith(f"draft {self.bad['ref']}") and "bad" in lines[0], out)
         self.assertEqual(lines[1].strip(), f"will not send: {self.why}")
-        self.assertTrue(lines[2].startswith("draft 1") and "good" in lines[2], out)
+        self.assertTrue(lines[2].startswith(f"draft {self.good['ref']}") and "good" in lines[2], out)
         result = json.loads(self.run_cli("draft", "--json")[1])
         self.assertEqual([d["problem"] for d in result["drafts"]], [self.why, None])
 
-    def test_draft_n_shows_the_bad_draft_then_the_problem(self):
-        code, out, err = self.run_cli("draft", "2")
+    def test_draft_shows_the_bad_draft_then_the_problem(self):
+        code, out, err = self.run_cli("draft", self.bad["id"])
         self.assertEqual((code, err), (1, ""))
-        self.assertTrue(out.startswith("draft 2 (draft)"), out)
+        self.assertTrue(out.startswith(f"draft {self.bad['ref']} (draft)"), out)
         self.assertIn("bcc:  eve@example.net\r\nX: 1", out)
-        self.assertTrue(out.rstrip("\n").endswith(f"Will not send draft 2: {self.why}"), out)
+        self.assertTrue(out.rstrip("\n").endswith(f"Will not send draft {self.bad['ref']}: {self.why}"), out)
         self.assertNotIn("send it with", out)
-        self.assertEqual(self.run_cli("draft", "1")[0], 0)
+        self.assertEqual(self.run_cli("draft", self.good["id"])[0], 0)
 
-    def test_send_n_shows_the_bad_draft_and_says_it_will_not_send(self):
-        code, out, err = self.run_cli("send", "2")
+    def test_send_shows_the_bad_draft_and_says_it_will_not_send(self):
+        code, out, err = self.run_cli("send", self.bad["ref"])
         self.assertEqual((code, err), (2, ""))
-        self.assertTrue(out.startswith("draft 2 (draft)"), out)
-        self.assertTrue(out.rstrip("\n").endswith(f"Will not send draft 2: {self.why}"), out)
+        self.assertTrue(out.startswith(f"draft {self.bad['ref']} (draft)"), out)
+        self.assertTrue(out.rstrip("\n").endswith(f"Will not send draft {self.bad['ref']}: {self.why}"), out)
         self.assertNotIn("Dry run", out)
-        self.assertEqual(self.run_cli("send", "1")[0], 1)
+        self.assertEqual(self.run_cli("send", self.good["ref"])[0], 1)
 
-    def test_send_n_apply_refuses_the_bad_draft_and_nothing_reaches_ses(self):
-        code, out, err = self.run_cli("send", "2", "--apply")
+    def test_send_apply_refuses_the_bad_draft_and_nothing_reaches_ses(self):
+        code, out, err = self.run_cli("send", self.bad["ref"], "--apply")
         self.assertEqual((code, out), (2, ""))
-        self.assertEqual(err, f"refused: will not send draft 2: {self.why}\n")
+        self.assertEqual(err, f"refused: will not send draft {self.bad['ref']}: {self.why}\n")
         self.assertEqual(self.calls, [])
-        self.assertEqual(json.loads(self.meta_path.read_text(encoding="utf-8"))["state"], "draft")
+        self.assertEqual(self.state(self.bad), "draft")
         self.assertFalse(self.sent.exists())
 
-    def test_a_bad_draft_is_fixed_by_editing_it_or_drafting_again(self):
-        self.assertEqual(self.build(subject="again")["number"], 3)
-        meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
-        meta["bcc"] = ["eve@example.net"]
-        self.meta_path.write_text(json.dumps(meta), encoding="utf-8")
-        self.assertEqual(self.run_cli("send", "2")[0], 1)
-        self.assertEqual(self.run_cli("send", "2", "--apply")[0], 0)
-        self.assertEqual(self.calls[0]["request"]["Destination"]["BccAddresses"], ["eve@example.net"])
+    def test_a_bad_draft_is_fixed_by_the_next_edit(self):
+        code, out, _ = self.run_cli("draft", self.bad["id"], *self.message_argv())
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.run_cli("send", f"{self.bad['id']}/2", "--apply")[0], 0)
+        self.assertEqual(self.calls[0]["request"]["Destination"]["BccAddresses"], ["owner@example.org"])
 
 
 class Threading(SendCase):
@@ -370,9 +378,9 @@ class Apply(SendCase):
     def test_apply_sends_the_draft_bytes_records_one_line_and_removes_it(self):
         attachment = self.tmp / "a.pdf"
         attachment.write_bytes(b"%PDF-1.4\n")
-        self.build(cc=["carol@example.net"], attach=[attachment])
-        raw = (self.drafts / "1.eml").read_bytes()
-        code, out, err = self.run_cli("send", "1", "--apply")
+        d = self.build(cc=["carol@example.net"], attach=[attachment])
+        raw = self.path(d, ".eml").read_bytes()
+        code, out, err = self.run_cli("send", d["ref"], "--apply")
         self.assertEqual((code, err), (0, ""))
         self.assertIn("sent  <0100abc-000000@email.amazonses.com>  A subject", out)
         (call,) = self.calls
@@ -388,6 +396,7 @@ class Apply(SendCase):
         self.assertEqual(len(lines), 1)
         line = json.loads(lines[0])
         self.assertEqual(line["message_id"], "<0100abc-000000@email.amazonses.com>")
+        self.assertEqual((line["ses_id"], line["draft"]), ("0100abc-000000", d["ref"]))
         self.assertEqual(line["attachments"], ["a.pdf"])
         self.assertEqual(line["reply_to"], ["owner@example.org"])
         self.assertEqual(stat.S_IMODE(self.sent.stat().st_mode), 0o600)
@@ -395,47 +404,190 @@ class Apply(SendCase):
         self.assertFalse((self.tmp / "mail").exists())
 
     def test_ses_failure_returns_the_draft_to_draft(self):
-        self.build()
+        d = self.build()
         self.ses["returncode"] = 254
-        code, _, err = self.run_cli("send", "1", "--apply")
+        code, _, err = self.run_cli("send", d["ref"], "--apply")
         self.assertEqual(code, 2)
-        self.assertIn("SES refused draft 1 (aws exit 254): denied", err)
-        self.assertEqual(json.loads((self.drafts / "1.json").read_text())["state"], "draft")
+        self.assertIn(f"SES refused draft {d['id']} (aws exit 254): denied", err)
+        self.assertEqual(self.state(d), "draft")
         self.assertFalse(self.sent.exists())
-        self.assertEqual(sorted(p.name for p in self.drafts.iterdir()), ["1.eml", "1.json"])
+        self.assertEqual(sorted(p.name for p in (self.drafts / d["id"]).iterdir()), ["1.eml", "1.json"])
+
+    def test_aws_that_cannot_run_returns_the_draft_to_draft(self):
+        d = self.build()
+        with mock.patch.object(send_module.subprocess, "run", side_effect=FileNotFoundError("aws")):
+            self.assertIn("could not run aws", self.run_cli("send", d["ref"], "--apply")[2])
+        self.assertEqual(sorted(p.name for p in (self.drafts / d["id"]).iterdir()), ["1.eml", "1.json"])
 
     def test_no_message_id_leaves_the_draft_sending_so_it_cannot_go_twice(self):
-        self.build()
-        self.ses["stdout"] = "not json"
-        self.assertEqual(self.run_cli("send", "1", "--apply")[0], 2)
-        self.assertEqual(json.loads((self.drafts / "1.json").read_text())["state"], "sending")
-        code, _, err = self.run_cli("send", "1", "--apply")
+        d = self.stuck()
+        code, _, err = self.run_cli("send", d["ref"], "--apply")
         self.assertEqual(code, 2)
         self.assertIn("marked 'sending'", err)
         self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.run_cli("send", d["ref"])[0], 2)  # the dry run says the same
 
-    def test_apply_refuses_a_missing_or_sending_draft(self):
-        code, _, err = self.run_cli("send", "7", "--apply")
+    def test_a_second_send_while_the_first_is_at_ses_is_refused(self):
+        d, inner = self.build(), []
+
+        def slow(command, **kwargs):
+            inner.append(self.run_cli("send", d["ref"], "--apply"))
+            return self.fake_run(command, **kwargs)
+
+        with mock.patch.object(send_module.subprocess, "run", slow):
+            self.assertEqual(self.run_cli("send", d["ref"], "--apply")[0], 0)
+        self.assertEqual(inner[0][0], 2)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_missing_draft_is_refused(self):
+        code, _, err = self.run_cli("send", f"{uuid.uuid7()}/1", "--apply")
         self.assertEqual(code, 2)
-        self.assertIn("no draft 7", err)
-        self.build()
-        meta_path = self.drafts / "1.json"
-        meta = json.loads(meta_path.read_text())
-        meta["state"] = "sending"
-        meta_path.write_text(json.dumps(meta))
-        code, _, err = self.run_cli("send", "1", "--apply")
-        self.assertEqual(code, 2)
-        self.assertIn("sending", err)
+        self.assertIn("it was sent or deleted, or never made", err)
         self.assertEqual(self.calls, [])
+
+
+class Identity(SendCase):
+    """An ID names one draft for good, and ID/EDIT one text of it."""
+
+    def test_repeating_a_send_never_sends_another_draft(self):
+        alice = self.build(to=["alice@example.net"])
+        self.assertEqual(self.run_cli("send", alice["ref"], "--apply")[0], 0)
+        bob = self.build(to=["bob@example.net"])
+        self.assertNotEqual(alice["id"], bob["id"])
+        self.assertEqual(self.run_cli("send", alice["ref"], "--apply")[0], 2)
+        self.assertEqual([c["request"]["Destination"]["ToAddresses"] for c in self.calls], [["alice@example.net"]])
+        self.assertEqual(send_module.ids(self.drafts), [bob["id"]])
+
+    def test_an_edit_after_approval_is_not_sent_and_the_approved_one_is_refused(self):
+        approved = self.build()
+        self.body.write_text("$1000\n", encoding="utf-8")
+        code, out, _ = self.run_cli("draft", approved["id"], *self.message_argv())
+        self.assertEqual(code, 0)
+        self.assertIn(f"send {approved['id']}/2 --apply", out)
+        code, _, err = self.run_cli("send", approved["ref"], "--apply")
+        self.assertEqual(code, 2)
+        self.assertIn(f"edit 2 is newer; show draft {approved['id']}/2", err)
+        self.assertEqual((self.calls, self.state(approved)), ([], "draft"))
+        self.assertIn("Hello.", self.run_cli("draft", approved["ref"])[1])  # edit 1 is kept
+        self.assertEqual(self.run_cli("send", f"{approved['id']}/2", "--apply")[0], 0)
+        self.assertEqual(list(self.drafts.iterdir()), [])  # every edit went with it
+
+    def test_apply_needs_the_edit(self):
+        d = self.build()
+        self.assertIn("--apply needs the edit too", self.run_cli("send", d["id"], "--apply")[2])
+        self.assertEqual(self.calls, [])
+
+    def test_only_a_whole_id_names_a_draft(self):
+        d = self.build()
+        for ref in ("1", d["id"][:8], d["id"].upper(), "..", f"../{self.drafts.name}", f"{d['id']}/", f"{d['id']}/0",
+                    f"{d['id']}/01", f"{d['id']}/1/..", ""):
+            for verb in (("draft",), ("send",), ("send", "--apply"), ("delete", "--apply"),
+                         ("settle", "--not-sent", "--apply")):
+                with self.subTest(ref=ref, verb=verb):
+                    self.assertIn("names no draft", self.run_cli(verb[0], ref, *verb[1:])[2])
+        self.assertEqual(send_module.ids(self.drafts), [d["id"]])
+
+    def test_an_edit_never_writes_over_another(self):
+        d = self.build()
+        (self.drafts / d["id"] / "2.eml").write_bytes(b"cut off before its .json")
+        self.assertEqual(send_module.draft(self.drafts, d["id"])["edit"], 1)
+        self.assertEqual(self.build(draft_id=d["id"])["edit"], 3)
+        self.assertEqual((self.drafts / d["id"] / "2.eml").read_bytes(), b"cut off before its .json")
+
+    def test_a_draft_that_is_gone_or_sending_takes_no_edit(self):
+        gone = self.build()
+        self.run_cli("send", gone["ref"], "--apply")
+        self.assertEqual(self.run_cli("draft", gone["id"], *self.message_argv())[0], 2)
+        self.assertFalse((self.drafts / gone["id"]).exists())
+        d = self.stuck()
+        self.assertIn("marked 'sending'", self.run_cli("draft", d["id"], *self.message_argv())[2])
+        self.assertEqual(send_module.edits(self.drafts, d["id"]), [1])
+
+
+class Delete(SendCase):
+    def test_delete_shows_then_removes_every_edit(self):
+        d, other = self.build(), self.build()
+        self.build(draft_id=d["id"])
+        code, out, _ = self.run_cli("delete", d["id"])
+        self.assertEqual(code, 1)
+        self.assertIn("Dry run: nothing deleted.", out)
+        self.assertEqual(len(send_module.ids(self.drafts)), 2)
+        self.assertEqual(self.run_cli("delete", d["id"], "--apply")[0], 0)
+        self.assertEqual([p.name for p in self.drafts.iterdir()], [other["id"]])
+        self.assertEqual(self.run_cli("delete", d["id"], "--apply")[0], 2)
+
+    def test_delete_takes_the_whole_draft_not_one_edit(self):
+        d = self.build()
+        self.assertIn("for the whole draft", self.run_cli("delete", d["ref"], "--apply")[2])
+        self.assertEqual(send_module.ids(self.drafts), [d["id"]])
+
+    def test_a_draft_that_may_have_gone_is_not_deleted(self):
+        d = self.stuck()
+        self.assertIn("marked 'sending'", self.run_cli("delete", d["id"], "--apply")[2])
+        self.assertEqual(self.state(d), "sending")
+
+    def test_what_a_crash_left_of_a_removed_draft_goes_at_the_next_removal(self):
+        d = self.build()
+        (self.drafts / f".{uuid.uuid7()}.gone").mkdir()
+        self.assertEqual(len(json.loads(self.run_cli("draft", "--json")[1])["drafts"]), 1)
+        self.run_cli("delete", d["id"], "--apply")
+        self.assertEqual(list(self.drafts.iterdir()), [])
+
+
+class Settle(SendCase):
+    COPY = "<0100abc-000001@email.amazonses.com>"
+
+    def test_not_sent_makes_it_a_draft_again(self):
+        d = self.stuck()
+        self.assertEqual(self.run_cli("settle", d["id"], "--not-sent")[0], 1)
+        self.assertEqual(self.state(d), "sending")
+        self.assertEqual(self.run_cli("settle", d["id"], "--not-sent", "--apply")[0], 0)
+        self.assertEqual(self.state(d), "draft")
+        self.assertEqual(self.run_cli("send", d["ref"], "--apply")[0], 0)
+
+    def test_the_message_id_of_its_copy_records_it_and_removes_the_draft(self):
+        d = self.stuck(subject="went")
+        code, out, _ = self.run_cli("settle", d["id"], "--message-id", self.COPY)
+        self.assertEqual(code, 1)
+        self.assertIn("recorded as sent", out)
+        self.assertFalse(self.sent.exists())
+        self.assertEqual(self.run_cli("settle", d["id"], "--message-id", self.COPY.strip("<>"), "--apply")[0], 0)
+        (line,) = send_module.sent_lines(self.sent)
+        self.assertEqual((line["message_id"], line["ses_id"], line["draft"], line["subject"], line["to"]),
+                         (self.COPY, "0100abc-000001", d["ref"], "went", ["bob@example.net"]))
+        self.assertEqual(list(self.drafts.iterdir()), [])
+
+    def test_a_crash_after_the_sent_log_was_written_settles_only_as_sent(self):
+        d = self.build()
+        with mock.patch.object(send_module, "_remove", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.run_cli("send", d["ref"], "--apply")
+        (line,) = send_module.sent_lines(self.sent)
+        code, _, err = self.run_cli("settle", d["id"], "--not-sent", "--apply")
+        self.assertEqual(code, 2)
+        self.assertIn(f"the sent log has it as {line['message_id']}", err)
+        self.assertEqual(self.run_cli("settle", d["id"], "--message-id", line["message_id"], "--apply")[0], 0)
+        self.assertEqual(send_module.sent_lines(self.sent), [line])
+        self.assertEqual(list(self.drafts.iterdir()), [])
+
+    def test_a_draft_that_is_not_sending_or_a_bad_message_id_is_refused(self):
+        d = self.build()
+        self.assertIn("nothing to settle", self.run_cli("settle", d["id"], "--not-sent", "--apply")[2])
+        d = self.stuck()
+        for bad in ("abc", "a b@example.net", "a@example.net\nX: 1", ""):
+            with self.subTest(bad=bad):
+                self.assertIn("not a Message-ID", self.run_cli("settle", d["id"], "--message-id", bad, "--apply")[2])
+        self.assertFalse(self.sent.exists())
 
 
 class DraftVerb(SendCase):
     def test_draft_builds_then_shows_the_destinations_and_never_sends(self):
         code, out, err = self.run_cli("draft", *self.message_argv())
         self.assertEqual((code, err), (0, ""))
-        self.assertIn("draft 1 (draft)", out)
-        self.assertIn("send it with: python3.14 ~/.claude/skills/qux-mail/mail.py send 1 --apply", out)
-        code, out, _ = self.run_cli("draft", "1")
+        (draft_id,) = send_module.ids(self.drafts)
+        self.assertIn(f"draft {draft_id}/1 (draft)", out)
+        self.assertIn(f"send it with: python3.14 ~/.claude/skills/qux-mail/mail.py send {draft_id}/1 --apply", out)
+        code, out, _ = self.run_cli("draft", draft_id)
         self.assertEqual(code, 0)
         self.assertIn("bcc:  owner@example.org", out)
         self.assertIn("profile ses-test, region us-east-1", out)
@@ -444,7 +596,7 @@ class DraftVerb(SendCase):
     def test_draft_lists_drafts_and_sent_lines_newest_first(self):
         self.assertIn("no drafts and nothing sent", self.run_cli("draft")[1])
         self.build(subject="first")
-        self.build(subject="second")
+        second = self.build(subject="second")
         self.sent.write_text(json.dumps({"message_id": "<old@x.example>", "sent_at": "t1", "subject": "s1",
                                          "to": ["bob@example.net"]}) + "\n"
                              + json.dumps({"message_id": "<new@x.example>", "sent_at": "t2", "subject": "s2",
@@ -456,40 +608,40 @@ class DraftVerb(SendCase):
         self.assertEqual([d["subject"] for d in result["drafts"]], ["second", "first"])
         self.assertEqual([s["message_id"] for s in result["sent"]], ["<new@x.example>", "<old@x.example>"])
         text = self.run_cli("draft")[1].splitlines()
-        self.assertTrue(text[0].startswith("draft 2"))
+        self.assertTrue(text[0].startswith(f"draft {second['ref']}"))
         self.assertTrue(text[2].startswith("sent  t2  s2"))
-
-    def test_a_number_and_message_args_do_not_mix(self):
-        self.build()
-        for verb in ("draft", "send"):
-            code, _, err = self.run_cli(verb, "1", "--subject", "again")
-            self.assertEqual(code, 2, verb)
-            self.assertIn("already built", err)
-        self.assertEqual(send_module.numbers(self.drafts), [1])
 
 
 class SendVerb(SendCase):
-    def test_send_n_is_a_dry_run(self):
-        self.build()
-        code, out, _ = self.run_cli("send", "1")
-        self.assertEqual(code, 1)
-        self.assertIn("draft 1 (draft)", out)
-        self.assertIn("Dry run: nothing sent.", out)
+    def test_send_is_a_dry_run(self):
+        d = self.build()
+        for ref in (d["id"], d["ref"]):
+            code, out, _ = self.run_cli("send", ref)
+            self.assertEqual(code, 1)
+            self.assertIn(f"draft {d['ref']} (draft)", out)
+            self.assertIn("Dry run: nothing sent.", out)
         self.assertEqual(self.calls, [])
         self.assertFalse(self.sent.exists())
 
     def test_send_with_message_args_drafts_first_and_sends_nothing(self):
         code, out, _ = self.run_cli("send", *self.message_argv())
         self.assertEqual(code, 1)
-        self.assertIn("draft 1 (draft)", out)
-        self.assertIn("send 1 --apply", out)
-        self.assertEqual(send_module.numbers(self.drafts), [1])
+        (draft_id,) = send_module.ids(self.drafts)
+        self.assertIn(f"draft {draft_id}/1 (draft)", out)
+        self.assertIn(f"send {draft_id}/1 --apply", out)
         self.assertEqual(self.calls, [])
 
-    def test_apply_takes_only_a_draft_number(self):
+    def test_send_of_a_draft_takes_no_message_args(self):
+        d = self.build()
+        code, _, err = self.run_cli("send", d["ref"], "--subject", "again")
+        self.assertEqual(code, 2)
+        self.assertIn(f"draft {d['id']} adds an edit", err)
+        self.assertEqual(send_module.edits(self.drafts, d["id"]), [1])
+
+    def test_apply_takes_only_a_draft(self):
         code, _, err = self.run_cli("send", *self.message_argv("--apply"))
         self.assertEqual(code, 2)
-        self.assertIn("--apply needs a draft number", err)
+        self.assertIn("--apply needs ID/EDIT", err)
         self.assertFalse(self.drafts.exists())
         self.assertEqual(self.calls, [])
 

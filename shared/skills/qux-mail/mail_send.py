@@ -1,13 +1,17 @@
-"""Send mail through AWS SES: build a numbered draft, show it, send it.
+"""Send mail through AWS SES: build a draft, edit it, show it, send it.
 
 Ported from delphi's mail/lib/_send.py, split so that building a draft and sending one are
-separate calls: `build` writes draft N, `listing` and `show` read, `apply` sends.
+separate calls: `build` writes an edit, `draft` and `ids` read, `apply` sends, `delete` removes
+a draft and `settle` clears one whose send was cut off.
 
-A draft is two files in the drafts folder: N.eml, the exact bytes SES gets, and N.json, its
-sending address, SES profile and region, destinations and state. `apply` marks the draft
-`sending` before it calls SES, so a crash or a retry cannot send it twice; on success it
-appends one line to the sent log and removes both files, and on an SES refusal it returns the
-draft to `draft`.
+A draft is a folder in the drafts folder named by its ID, a UUID made from the time it was
+created (uuid7), so an ID is never used twice. It holds every edit, numbered from 1: K.eml, the
+exact bytes SES gets, and K.json, its sending address, SES profile and region and destinations.
+ID/K names one edit, and only the newest one can be sent, so what goes is what was shown.
+
+`apply` creates the file `sending` in the folder before it calls SES, which only one run can
+do, so a crash or a retry cannot send the draft twice. On success it appends one line to the
+sent log and removes the folder; on an SES refusal it removes `sending`.
 
 Every per-domain value (SES profile, region, Bcc, Reply-To, name, deprecated) comes from the
 sender config. Two flags change one: `bcc` adds addresses to the config's Bcc, and `reply_to`
@@ -26,8 +30,11 @@ import email.utils
 import json
 import mimetypes
 import os
+import re
+import shutil
 import subprocess
 import tomllib
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from email import policy
@@ -46,6 +53,12 @@ POLICY = policy.SMTP.clone(max_line_length=998)
 
 # The domain of every Message-ID SES assigns, so the manifest can record it at send time.
 SES_MESSAGE_DOMAIN = "email.amazonses.com"
+
+EDIT = re.compile(r"[1-9][0-9]*")
+# The file in a draft's folder that says a send has started; it holds the edit being sent.
+SENDING = "sending"
+MAYBE_SENT = ("marked 'sending': an earlier send may have gone. Look for its Bcc copy, then settle the "
+              "draft: `mail.py settle ID`")
 
 
 @dataclass(frozen=True)
@@ -202,43 +215,97 @@ def _append_private(path, line):
     path.chmod(0o600)
 
 
-def numbers(drafts):
-    """The numbers of the drafts in the folder, ascending."""
-    if not drafts.is_dir():
-        return []
-    return sorted(int(p.stem) for p in drafts.glob("*.json") if p.stem.isdigit())
+def parse_ref(text):
+    """(ID, edit) of `ID/EDIT`, or (ID, None) of `ID`. The whole ID is needed: the start of one is
+    its creation time, which another draft may share."""
+    draft_id, slash, edit = text.partition("/")
+    try:
+        known = str(uuid.UUID(draft_id)) == draft_id
+    except ValueError:
+        known = False
+    if not known or (slash and not EDIT.fullmatch(edit)):
+        raise Refusal(f"{text!r} names no draft: give its ID, or ID/EDIT, as `mail.py draft` lists them")
+    return draft_id, int(edit) if slash else None
 
 
-def _meta_path(drafts, number):
-    return drafts / f"{number}.json"
+def edits(drafts, draft_id):
+    """The numbers of a draft's edits, ascending. An edit's .json is written last, so it is whole."""
+    return sorted(int(p.stem) for p in (drafts / draft_id).glob("*.json")
+                  if EDIT.fullmatch(p.stem) and p.with_suffix(".eml").exists())
 
 
-def _eml_path(drafts, number):
-    return drafts / f"{number}.eml"
+def ids(drafts):
+    """The IDs of the drafts in the folder, oldest first."""
+    def is_draft(name):
+        try:
+            return bool(parse_ref(name)[0] and edits(drafts, name))
+        except Refusal:
+            return False
+
+    return sorted(p.name for p in drafts.iterdir() if is_draft(p.name)) if drafts.is_dir() else []
 
 
-def _meta(drafts, number):
-    """Draft `number`'s sidecar; a refusal when there is no such draft."""
-    path = _meta_path(drafts, number)
-    if not path.exists() or not _eml_path(drafts, number).exists():
-        raise Refusal(f"no draft {number} in {drafts}")
-    return json.loads(path.read_text(encoding="utf-8"))
+def _meta_path(drafts, draft_id, edit):
+    return drafts / draft_id / f"{edit}.json"
 
 
-def _write_meta(drafts, number, meta):
-    _write_private(_meta_path(drafts, number), (json.dumps(meta, indent=2) + "\n").encode())
+def _eml_path(drafts, draft_id, edit):
+    return drafts / draft_id / f"{edit}.eml"
 
 
-def _check_draft(drafts, number, meta, message):
-    """Refuse draft `number` when an address in its sidecar or its headers fails the check:
-    the sidecar's destinations are what SES sends to, and its From header is the sender."""
-    where = f"draft {number} {_meta_path(drafts, number)}"
+def _load(drafts, draft_id, edit):
+    """(edit, sidecar, bytes) of one edit, the newest when `edit` is None; a refusal when there is none."""
+    known = edits(drafts, draft_id)
+    if not known:
+        raise Refusal(f"no draft {draft_id} in {drafts}: it was sent or deleted, or never made")
+    if edit is not None and edit not in known:
+        raise Refusal(f"draft {draft_id} has no edit {edit}; its newest is {known[-1]}")
+    edit = edit or known[-1]
+    try:
+        return (edit, json.loads(_meta_path(drafts, draft_id, edit).read_text(encoding="utf-8")),
+                _eml_path(drafts, draft_id, edit).read_bytes())
+    except FileNotFoundError as exc:
+        raise Refusal(f"draft {draft_id} was sent or deleted just now") from exc
+
+
+def _claim(drafts, draft_id, edit):
+    """Mark the draft `sending`. Only one run can create the file, so only one goes on."""
+    try:
+        fd = os.open(drafts / draft_id / SENDING, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError as exc:
+        raise Refusal(f"draft {draft_id} is {MAYBE_SENT}") from exc
+    except FileNotFoundError as exc:
+        raise Refusal(f"no draft {draft_id} in {drafts}: it was sent or deleted, or never made") from exc
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(str(edit))
+
+
+def _release(drafts, draft_id):
+    (drafts / draft_id / SENDING).unlink()
+
+
+def _remove(drafts, draft_id):
+    """Remove a draft's whole folder. The rename takes it away in one step, so a crash cannot
+    leave half a draft without its `sending` mark; what one leaves behind goes at the next removal."""
+    (drafts / draft_id).rename(drafts / f".{draft_id}.gone")
+    for folder in drafts.glob(".*.gone"):
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _check_draft(drafts, draft_id, edit, meta, message):
+    """Refuse an edit that is not the draft's newest, or that holds an address that fails the check
+    in its sidecar or its headers: the sidecar's destinations are what SES sends to, and its From
+    header is the sender."""
+    newest = max(edits(drafts, draft_id), default=edit)
+    if edit != newest:
+        raise Refusal(f"edit {newest} is newer; show draft {draft_id}/{newest}")
+    where = str(_meta_path(drafts, draft_id, edit))
     if len(_checked_addresses(f"{where}: from", [meta.get("from")])) != 1:
         raise Refusal(f"{where}: from {meta.get('from')!r}: holds more than one address")
     for field in ("to", "cc", "bcc"):
         values = meta.get(field)
         _checked_addresses(f"{where}: {field}", values if isinstance(values, list) else [values])
-    where = f"draft {number} {_eml_path(drafts, number)}"
+    where = str(_eml_path(drafts, draft_id, edit))
     for name in ("From", "To", "Cc", "Reply-To"):
         _checked_addresses(f"{where}: {name}", [str(v) for v in message.get_all(name, [])])
 
@@ -250,23 +317,26 @@ def _shown(value):
     return [str(v) for v in value] if isinstance(value, list) else [str(value)]
 
 
-def draft(drafts, number):
-    """Draft `number` as data: its sidecar, its header block as stored, its text, and `problem`:
-    why it will not send (an address that fails the check), or None. A bad draft is still read,
-    so it can be listed, shown and fixed; apply refuses it."""
-    meta = _meta(drafts, number)
-    raw = _eml_path(drafts, number).read_bytes()
+def draft(drafts, draft_id, edit=None):
+    """One edit of a draft as data, the newest when `edit` is None: its sidecar, its header block as
+    stored, its text, and `problem`: why it will not send (a newer edit, a send already started, an
+    address that fails the check), or None. A bad draft is still read, so it can be listed, shown
+    and edited; apply refuses it."""
+    edit, meta, raw = _load(drafts, draft_id, edit)
     message = BytesParser(policy=POLICY).parsebytes(raw)
+    sending = (drafts / draft_id / SENDING).exists()
     try:
-        _check_draft(drafts, number, meta, message)
-        problem = None
+        _check_draft(drafts, draft_id, edit, meta, message)
+        problem = f"it is {MAYBE_SENT}" if sending else None
     except Refusal as exc:
         problem = str(exc)
     head = raw.split(b"\r\n\r\n", 1)[0].decode("utf-8", errors="replace")
     body = message.get_body(("plain",))
     return {
-        "number": number,
-        "state": meta["state"],
+        "id": draft_id,
+        "edit": edit,
+        "ref": f"{draft_id}/{edit}",
+        "state": "sending" if sending else "draft",
         "from": str(meta.get("from")),
         "profile": meta["profile"],
         "region": meta["region"],
@@ -276,7 +346,7 @@ def draft(drafts, number):
         "problem": problem,
         "subject": str(message["Subject"] or ""),
         "attachments": [str(p.get_filename()) for p in message.iter_attachments()],
-        "path": str(_eml_path(drafts, number)),
+        "path": str(_eml_path(drafts, draft_id, edit)),
         "head": head.replace("\r\n", "\n"),
         "text": str(body.get_content()).replace("\r\n", "\n") if body is not None else "",
     }
@@ -298,9 +368,11 @@ def _header(message, name, value):
 
 
 def build(*, senders, drafts, sent=None, store=None,  # pylint: disable=too-many-arguments,too-many-locals
-          sender, to, cc, bcc, reply_to, subject, body, attach, in_reply_to):
-    """Build the message, write it as the next draft number, and return that draft. `sent` and
-    `store` are read only to thread a reply (`in_reply_to`)."""
+          sender, to, cc, bcc, reply_to, subject, body, attach, in_reply_to, draft_id=None):
+    """Build the message, write it as a new draft, or as the next edit of `draft_id`, and return
+    it. `sent` and `store` are read only to thread a reply (`in_reply_to`)."""
+    if draft_id is not None and draft(drafts, draft_id)["state"] == "sending":
+        raise Refusal(f"draft {draft_id} is {MAYBE_SENT}")
     if not sender or not to or not subject or body is None:
         raise Refusal("a draft needs --from, --to, --subject and --body")
     if len(_checked_addresses("--from", [sender])) != 1:
@@ -344,12 +416,29 @@ def build(*, senders, drafts, sent=None, store=None,  # pylint: disable=too-many
             bcc_addrs.append(addr)
             seen.add(addr.lower())
 
-    _make_private_dir(drafts)
-    number = (numbers(drafts) or [0])[-1] + 1
-    _write_private(_eml_path(drafts, number), message.as_bytes())
-    _write_meta(drafts, number, {"from": config.address, "profile": config.profile, "region": config.region,
-                         "to": to_addrs, "cc": cc_addrs, "bcc": bcc_addrs, "state": "draft"})
-    return draft(drafts, number)
+    return _add_edit(drafts, draft_id, message.as_bytes(), {
+        "from": config.address, "profile": config.profile, "region": config.region,
+        "to": to_addrs, "cc": cc_addrs, "bcc": bcc_addrs})
+
+
+def _add_edit(drafts, draft_id, raw, meta):
+    """Write the next edit of `draft_id`, or edit 1 of a new draft when it is None. An edit is never
+    written over another, and a draft that is gone is not made again."""
+    if draft_id is None:
+        draft_id = str(uuid.uuid7())
+        _make_private_dir(drafts / draft_id)
+    taken = [int(p.stem) for p in (drafts / draft_id).glob("*.eml") if EDIT.fullmatch(p.stem)]
+    edit = max(taken, default=0) + 1
+    try:
+        fd = os.open(_eml_path(drafts, draft_id, edit), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        _write_private(_meta_path(drafts, draft_id, edit), (json.dumps(meta, indent=2) + "\n").encode())
+    except FileExistsError as exc:
+        raise Refusal(f"draft {draft_id} was edited at the same moment; show it, then edit it again") from exc
+    except FileNotFoundError as exc:
+        raise Refusal(f"draft {draft_id} was sent or deleted just now") from exc
+    return draft(drafts, draft_id, edit)
 
 
 def ses_request(meta, raw):
@@ -364,65 +453,109 @@ def ses_request(meta, raw):
     }
 
 
-def _call_ses(drafts, number, meta, raw):
-    """Hand draft `number` to SES; its MessageId, or a refusal saying what happened."""
-    request = drafts / f".{number}.ses.json"
-    _write_private(request, json.dumps(ses_request(meta, raw)).encode())
+def _call_ses(drafts, draft_id, meta, raw):
+    """Hand a draft to SES; its MessageId, or a refusal saying what happened."""
+    request = drafts / draft_id / ".ses.json"
     command = ["aws", "sesv2", "send-email", "--profile", meta["profile"], "--region", meta["region"],
                "--cli-input-json", f"file://{request}", "--output", "json"]
     try:
+        _write_private(request, json.dumps(ses_request(meta, raw)).encode())
         done = subprocess.run(command, capture_output=True, text=True, check=False)
     except OSError as exc:
-        meta["state"] = "draft"
-        _write_meta(drafts, number, meta)
-        raise Refusal(f"could not run aws: {exc}; draft {number} not sent") from exc
+        _release(drafts, draft_id)
+        raise Refusal(f"could not run aws: {exc}; draft {draft_id} not sent") from exc
     finally:
         request.unlink(missing_ok=True)
     if done.returncode != 0:
-        meta["state"] = "draft"
-        _write_meta(drafts, number, meta)
-        raise Refusal(f"SES refused draft {number} (aws exit {done.returncode}): {done.stderr.strip()}")
+        _release(drafts, draft_id)
+        raise Refusal(f"SES refused draft {draft_id} (aws exit {done.returncode}): {done.stderr.strip()}")
     try:
         return str(json.loads(done.stdout)["MessageId"])
     except (ValueError, KeyError, TypeError) as exc:
         # aws exited 0, so SES may have accepted it: the draft stays `sending`, which refuses
         # a second --apply, rather than risk sending it twice.
-        raise Refusal(f"aws exited 0 but printed no MessageId; draft {number} stays 'sending' so it "
+        raise Refusal(f"aws exited 0 but printed no MessageId; draft {draft_id} stays 'sending' so it "
                       f"cannot go twice. aws printed: {done.stdout.strip()!r}") from exc
 
 
-def apply(drafts, number, sent):
-    """Send draft `number`: mark it, call SES, append its line to the sent log, remove the draft."""
-    meta = _meta(drafts, number)
-    if meta["state"] == "sending":
-        raise Refusal(f"draft {number} is marked 'sending': an earlier send may have gone. Look for its "
-                      f"Bcc copy before setting its state to 'draft' in {_meta_path(drafts, number)}")
-    raw = _eml_path(drafts, number).read_bytes()
-    shown = draft(drafts, number)
-    if shown["problem"]:
-        raise Refusal(f"will not send draft {number}: {shown['problem']}")
-    meta["state"] = "sending"
-    _write_meta(drafts, number, meta)
-    ses_id = _call_ses(drafts, number, meta, raw)
-
+def _sent_line(ref, meta, raw, message_id, when):
+    """The sent log's line for one sent edit."""
     message = BytesParser(policy=POLICY).parsebytes(raw)
-    line = {
-        "ses_id": ses_id,
-        "message_id": f"<{ses_id}@{SES_MESSAGE_DOMAIN}>",
-        "sent_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    return {
+        "ses_id": message_id.strip("<>").partition("@")[0],
+        "message_id": message_id,
+        "draft": ref,
+        "sent_at": when.astimezone().isoformat(timespec="seconds"),
         "from": meta["from"],
         "to": meta["to"],
         "cc": meta["cc"],
         "bcc": meta["bcc"],
         "reply_to": _addresses([str(message["Reply-To"])]) if message["Reply-To"] else [],
-        "subject": shown["subject"],
+        "subject": str(message["Subject"] or ""),
         "in_reply_to": str(message["In-Reply-To"]) if message["In-Reply-To"] else None,
         "references": str(message["References"]) if message["References"] else None,
-        "attachments": shown["attachments"],
+        "attachments": [str(p.get_filename()) for p in message.iter_attachments()],
         "profile": meta["profile"],
         "region": meta["region"],
     }
+
+
+def _log(sent, line):
     _append_private(sent, json.dumps(line, ensure_ascii=False) + "\n")
-    _eml_path(drafts, number).unlink()
-    _meta_path(drafts, number).unlink()
+
+
+def apply(drafts, draft_id, edit, sent):
+    """Send one edit, the draft's newest: mark the draft, call SES, append its line to the sent log,
+    remove the draft. The edit is read and checked after the mark, so no other run is sending it."""
+    _claim(drafts, draft_id, edit)
+    try:
+        _, meta, raw = _load(drafts, draft_id, edit)
+        _check_draft(drafts, draft_id, edit, meta, BytesParser(policy=POLICY).parsebytes(raw))
+    except Refusal as exc:
+        _release(drafts, draft_id)
+        raise Refusal(f"will not send draft {draft_id}/{edit}: {exc}") from exc
+    ses_id = _call_ses(drafts, draft_id, meta, raw)
+    line = _sent_line(f"{draft_id}/{edit}", meta, raw, f"<{ses_id}@{SES_MESSAGE_DOMAIN}>", datetime.now())
+    _log(sent, line)
+    _remove(drafts, draft_id)
     return line
+
+
+def delete(drafts, draft_id, write):
+    """Remove a draft with every edit when `write`; return its newest edit, as `draft` shows it."""
+    shown = draft(drafts, draft_id)
+    if shown["state"] == "sending":
+        raise Refusal(f"draft {draft_id} is {MAYBE_SENT}")
+    if write:
+        _claim(drafts, draft_id, shown["edit"])  # so that no run starts sending it meanwhile
+        _remove(drafts, draft_id)
+    return shown
+
+
+def settle(drafts, draft_id, message_id, sent, write):
+    """Clear a draft left `sending`. With the Message-ID of its Bcc copy it went: record it in the
+    sent log and remove the draft. With None it did not go: it is a draft again. Return (the edit
+    that was being sent, its sent line or None); nothing is written unless `write`."""
+    mark = drafts / draft_id / SENDING
+    if draft(drafts, draft_id)["state"] != "sending":
+        raise Refusal(f"draft {draft_id} is not marked 'sending'; there is nothing to settle")
+    marked = mark.read_text(encoding="utf-8")
+    edit, meta, raw = _load(drafts, draft_id, int(marked) if EDIT.fullmatch(marked) else None)
+    ref = f"{draft_id}/{edit}"
+    logged = next((line for line in sent_lines(sent) if line.get("draft") == ref), None)
+    if message_id is None:
+        if logged:
+            raise Refusal(f"draft {ref} was sent: the sent log has it as {logged['message_id']}. "
+                          f"Settle it with --message-id '{logged['message_id']}'")
+        if write:
+            _release(drafts, draft_id)
+        return draft(drafts, draft_id, edit), None
+    if not re.fullmatch(r"<?[^\s<>@]+@[^\s<>@]+>?", message_id):
+        raise Refusal(f"--message-id {message_id!r}: not a Message-ID")
+    shown = draft(drafts, draft_id, edit)
+    line = logged or _sent_line(ref, meta, raw, _bracketed(message_id), datetime.fromtimestamp(mark.stat().st_mtime))
+    if write:
+        if not logged:
+            _log(sent, line)
+        _remove(drafts, draft_id)
+    return shown, line

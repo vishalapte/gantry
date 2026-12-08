@@ -392,8 +392,10 @@ through SES. It is standard-library Python only.
 | `resolve <message-id>` | prints the path of the stored `.eml` for a Message-ID | nothing |
 | `ingest <file.eml>...` | moves a `.eml` into the store byte for byte (`--copy` keeps the source); `exists` when it is already stored under any name | with `--apply` |
 | `pin <message-id>...` | locks each stored `.eml` with the macOS immutable flag; `--check` reports unlocked ones, `--unpin` unlocks | with `--apply` |
-| `draft` | builds draft N, the exact bytes SES will send, and shows it; with no arguments, lists drafts and sent mail; `/qux-mail-draft` writes one, subject and body included | a draft only |
-| `send N` | shows draft N as it will go; `send N --apply` sends it through `aws sesv2 send-email` | with `--apply` |
+| `draft` | builds a draft, the exact bytes SES will send, and shows it with its ID; `draft ID` with a message adds an edit; with no arguments, lists drafts and sent mail; `/qux-mail-draft` writes one, subject and body included | a draft only |
+| `send ID/EDIT` | shows that edit as it will go; with `--apply`, sends it through `aws sesv2 send-email` | with `--apply` |
+| `delete ID` | removes a draft and every edit | with `--apply` |
+| `settle ID` | clears a draft whose send was cut off: `--not-sent` makes it a draft again, `--message-id` records it as sent | with `--apply` |
 | `dmarc` | reads every DMARC report in the store and ranks threats, holes and statistics; `/qux-mail-dmarc` runs it | nothing |
 | `configure <domain> --service S` | sets the domain's DNS for a mail service, as [Domain setups](#mail-services) says; `/qux-mail-configure` runs it | DNS, with `--apply` |
 
@@ -406,9 +408,12 @@ case combine them, `-word` excludes, quotes make a phrase, and `--from X` is `fr
 
 ### Sending
 
-`send N --apply` takes only a draft number, so what goes out is the draft that was shown. The
-draft is marked `sending` before SES is called, so a retry cannot send it twice, and each send
-adds one line to the sent log. The From header, display name included, is delivered as
+A draft is a folder named by its ID, a UUID made from its creation time, so an ID is never used
+twice. The folder keeps every edit: `<ID>/1.eml`, `<ID>/2.eml`, each with its `.json`.
+`send ID/EDIT --apply` takes only the newest edit, so what goes out is what was shown: an edit made
+after an approval needs its own. The draft is marked `sending` before SES is called, so a retry
+cannot send it twice; `settle` clears the mark when a send was cut off. A send removes the folder
+and adds one line to the sent log. The From header, display name included, is delivered as
 drafted; SES sets the Date.
 
 ### DMARC
@@ -453,8 +458,8 @@ refuses and names both.
 | `ENINE_MAIL_STORE` | `--store DIR` | the mail store | `search`, `resolve`, `ingest`, `pin`, `dmarc`; a reply's threading |
 | `ENINE_MAIL_IDENTITY` | `--identity FILE` | the owner-address file | `ingest`, to tell sent mail from received |
 | `ENINE_MAIL_SENDERS` | `--senders FILE` | the sender config | `draft` and `send` with message arguments; `qux-aws-ses` |
-| `ENINE_MAIL_DRAFTS` | `--drafts DIR` | the drafts folder | `draft`, `send` |
-| `ENINE_MAIL_SENT` | `--sent FILE` | the sent log, one JSON line per send | listing drafts, `send N --apply`; a reply's threading |
+| `ENINE_MAIL_DRAFTS` | `--drafts DIR` | the drafts folder | `draft`, `send`, `delete`, `settle` |
+| `ENINE_MAIL_SENT` | `--sent FILE` | the sent log, one JSON line per send | listing drafts, `send --apply`, `settle`; a reply's threading |
 
 `shared/env.json` sets them, so every agent session finds them, and
 `./install --agent NAME` puts the agent's name in place of `<agent>`:
