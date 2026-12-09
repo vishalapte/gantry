@@ -293,7 +293,46 @@ class FindingReports(DmarcCase):
         self.put(message("Report Domain: example.org", attach=gzip.compress(report_xml(
             records=[(spoofer, 1, "none", "pass", "pass", D)], rid="forged"))), name="forged", auth=False)
         threat = [t for t in self.scan()["threats"] if t["source_ip"] == spoofer]
-        self.assertEqual([(t["severity"], t["seen_passing"]) for t in threat], [("high", False)])
+        self.assertEqual([(t["severity"], t["pass_claimed_by"]) for t in threat], [("high", [])])
+
+    def test_signed_passes_never_lower_a_delivered_threat_and_name_who_signed_them(self):
+        spoofer = "198.51.100.7"
+        self.put(message("Report Domain: example.org", attach=gzip.compress(report_xml(
+            day=date.today(), records=[(spoofer, 5, "none", "fail", "fail", "attacker.example")], rid="real"))),
+            name="real")
+        for n, sender in enumerate(("attacker.example", "second.example", "attacker.example")):
+            raw = message("Report Domain: example.org", attach=gzip.compress(report_xml(
+                day=date.today(), org="google.com", rid=f"claim{n}",  # the name inside is the sender's to write
+                records=[(spoofer, 900, "none", "pass", "pass", D)])))
+            self.put(raw.replace(b"@rcv.example", b"@" + sender.encode(), 1), name=f"claim{n}")
+        result = self.scan(today=date.today())
+        self.assertEqual(result["stats"]["total"]["reports"], 4)
+        self.assertEqual([(t["source_ip"], t["severity"], t["pass_claimed_by"]) for t in result["threats"]],
+                         [(spoofer, "high", ["attacker.example", "second.example"])])
+        code, out, _ = self.run_cli("dmarc")
+        self.assertEqual(code, 1, out)
+        row = next(line for line in out.splitlines() if spoofer in line)
+        self.assertTrue(row.startswith("high"), row)
+        self.assertIn("attacker.example, second.example", row)
+
+    def test_a_signed_report_cannot_cancel_or_replace_another_reporters_failures(self):
+        spoofer = "198.51.100.7"
+
+        def put(name, sender, count, disposition, rid):
+            raw = message("Report Domain: example.org", attach=gzip.compress(report_xml(
+                records=[(spoofer, count, disposition, "fail", "fail", "x.example")], rid=rid)))
+            self.put(raw.replace(b"@rcv.example", b"@" + sender.encode(), 1), name=name, month=months[name])
+
+        # the walk meets one of the two copies first, whichever order it takes
+        months = {"before": "2026/10", "real": "2026/11", "after": "2026/12", "negative": "2026/11"}
+        put("real", "rcv.example", 5, "none", "r1")
+        put("before", "attacker.example", 1, "reject", "r1")
+        put("after", "second.example", 1, "reject", "r1")
+        put("negative", "attacker.example", -5, "none", "r2")
+        result = self.scan()
+        self.assertEqual([(t["source_ip"], t["severity"], t["delivered"]) for t in result["threats"]],
+                         [(spoofer, "high", 5)])
+        self.assertEqual((result["duplicates"], result["unparseable"]), (0, 1))
 
     def test_a_report_sent_to_dmarc_is_read_whatever_its_subject_and_sender(self):
         msg = EmailMessage()
@@ -353,10 +392,10 @@ class Ranking(DmarcCase):
         self.put(message(f"Report Domain: {kwargs.get('domain', D)}",
                          attach=gzip.compress(report_xml(rid=name, **kwargs))), name=name, month=month)
 
-    def test_threats_rank_recent_then_delivered_then_legitimate_and_blocked_go_to_stats(self):
+    def test_threats_rank_recent_then_delivered_then_claimed_and_blocked_go_to_stats(self):
         old = TODAY - timedelta(days=200)
         self.add("legit", records=[("192.0.2.1", 5, "none", "pass", "pass", D),
-                                   ("192.0.2.1", 1, "none", "fail", "fail", D)])
+                                   ("192.0.2.1", 1, "reject", "fail", "fail", D)])
         self.add("blocked", records=[("198.51.100.7", 2, "reject", "fail", "fail", "spoof.example")])
         self.add("delivered", p="none", records=[("203.0.113.5", 3, "none", "fail", "fail", "spoof.example")])
         self.add("old", day=old, p="none", records=[("203.0.113.99", 9, "none", "fail", "fail", "spoof.example")])

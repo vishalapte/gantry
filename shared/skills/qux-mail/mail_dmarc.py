@@ -11,9 +11,10 @@ server's own Authentication-Results says DKIM passed for its From domain; any ot
 and listed by sender.
 
 The analysis puts threats first: senders that failed DMARC while using the domain and were
-delivered, or the domain's own senders failing. A stranger whose every message was quarantined
-or rejected is the policy working, and is counted with the statistics as blocked. Then holes: a published policy that lets spoofed mail through, and legitimate
-senders whose pass rests on one mechanism. Then the statistics.
+delivered, or were blocked though a report says they pass. Any other sender whose every message
+was quarantined or rejected is the policy working, and is counted with the statistics as
+blocked. Then holes: a published policy that lets spoofed mail through, and legitimate senders
+whose pass rests on one mechanism. Then the statistics.
 
 Every report is untrusted input: decompressed size is capped and a part that will not parse is
 counted, never fatal.
@@ -198,7 +199,9 @@ def _utc_day(epoch: str) -> str:
 
 
 def parse_aggregate(xml: bytes) -> dict | None:
-    """One aggregate report as a dict, or None when the document is not a DMARC feedback."""
+    """One aggregate report as a dict, or None when the document is not a DMARC feedback.
+
+    ValueError for a count below 0, which would cancel what other reports counted."""
     root = _strip_ns(ET.fromstring(xml))
     if root.tag != "feedback":
         return None
@@ -219,9 +222,12 @@ def parse_aggregate(xml: bytes) -> dict | None:
     for rec in root.findall("record"):
         dkim = _text(rec, "row/policy_evaluated/dkim").lower()
         spf = _text(rec, "row/policy_evaluated/spf").lower()
+        count = int(_text(rec, "row/count") or 0)
+        if count < 0:
+            raise ValueError(f"a count of {count}")
         report["records"].append({
             "source_ip": _text(rec, "row/source_ip"),
-            "count": int(_text(rec, "row/count") or 0),
+            "count": count,
             "disposition": _text(rec, "row/policy_evaluated/disposition").lower() or "none",
             "dkim": dkim,
             "spf": spf,
@@ -264,7 +270,7 @@ def parse_failure(msg) -> list[dict]:
 
 def collect(store: Path, account=None, lo: date | None = None,  # pylint: disable=too-many-locals
             hi: date | None = None) -> dict:
-    """Every report in the store: aggregates deduplicated by (reporter, report id), failures.
+    """Every report in the store: aggregates deduplicated by (From domain, reporter, report id), failures.
 
     A report the receiver did not authenticate is not opened; it is counted by its From address.
     """
@@ -305,7 +311,10 @@ def collect(store: Path, account=None, lo: date | None = None,  # pylint: disabl
                 if report is None:
                     continue
                 held += 1
-                key = (report["org"], report["report_id"] or (report["begin"], report["end"], report["domain"]))
+                # org is only what the report calls itself; signer is the domain its mail is signed for
+                report["signer"] = sender.rpartition("@")[2]
+                key = (report["signer"], report["org"],
+                       report["report_id"] or (report["begin"], report["end"], report["domain"]))
                 if key in aggregates:
                     duplicates += 1
                     continue
@@ -381,12 +390,16 @@ def _sender(rec: dict) -> str:
 def failed_sources(reports: list[dict], today: date, recent_days: int) -> list[dict]:
     """One row per (domain, source IP) that failed DMARC, worst first.
 
-    A source that also passed for the same domain is a legitimate sender failing some of the
-    time (forwarding, a mailing list, a key rotation): low. One that never passed is a stranger
-    using the domain: high when a receiver delivered its mail, blocked when every message was
-    quarantined or rejected.
+    High when a receiver delivered its mail, whatever any report says it passed: anyone with a
+    domain can sign a report, so a pass is a claim, shown by the From domain of the mail that made
+    it. When every message was quarantined or rejected, a claimed pass makes it low, as it may be
+    the domain's own sender being turned away; with none it is a stranger, blocked.
     """
-    passing = {(r["domain"], rec["source_ip"]) for r in reports for rec in r["records"] if rec["dmarc"] == "pass"}
+    claims: dict[tuple, set] = defaultdict(set)
+    for report in reports:
+        for rec in report["records"]:
+            if rec["dmarc"] == "pass":
+                claims[report["domain"], rec["source_ip"]].add(report["signer"])
     rows: dict[tuple, dict] = {}
     for report in reports:
         for rec in report["records"]:
@@ -397,7 +410,7 @@ def failed_sources(reports: list[dict], today: date, recent_days: int) -> list[d
                 "domain": report["domain"], "source_ip": rec["source_ip"], "messages": 0,
                 "delivered": 0, "quarantined": 0, "rejected": 0, "first": report["end"],
                 "last": report["end"], "reporters": set(), "senders": set(), "reasons": set(),
-                "header_from": set(), "seen_passing": key in passing,
+                "header_from": set(), "pass_claimed_by": sorted(claims.get(key, ())),
             })
             row["messages"] += rec["count"]
             outcome = {"none": "delivered", "quarantine": "quarantined", "reject": "rejected"}
@@ -412,10 +425,10 @@ def failed_sources(reports: list[dict], today: date, recent_days: int) -> list[d
     for row in rows.values():
         age = (today - date.fromisoformat(row["last"])).days if row["last"] else None
         row["recent"] = age is not None and age <= recent_days
-        if row["seen_passing"]:
-            row["severity"] = "low"
-        elif row["delivered"]:
+        if row["delivered"]:
             row["severity"] = "high"
+        elif row["pass_claimed_by"]:
+            row["severity"] = "low"
         else:
             row["severity"] = "blocked"
         for key in ("reporters", "senders", "reasons", "header_from"):
@@ -427,9 +440,9 @@ def failed_sources(reports: list[dict], today: date, recent_days: int) -> list[d
 
 
 def threats(sources: list[dict]) -> list[dict]:
-    """The failed sources the owner can act on: mail a receiver delivered, and the domain's own
-    senders failing. A stranger whose every message was blocked is the policy working: it is
-    counted in the statistics (`blocked`), not here."""
+    """The failed sources the owner can act on: mail a receiver delivered, and blocked mail from a
+    source some report says passes. Any other blocked source is the policy working: it is counted
+    in the statistics (`blocked`), not here."""
     return [s for s in sources if s["severity"] != "blocked"]
 
 
@@ -619,7 +632,7 @@ def dmarc(*, store: Path, account=None, domain=None, after=None,  # pylint: disa
 def alarming(result: dict) -> bool:
     """Whether the result holds a recent delivered threat, a recent failure report, or a high hole.
 
-    A low threat is the domain's own sender failing some of the time: worth reading, not alarming."""
+    A low threat had nothing delivered: worth reading, not alarming."""
     return (any(t["recent"] and t["severity"] != "low" for t in result["threats"])
             or any(f["recent"] for f in result["failure_reports"])
             or any(h["severity"] == "high" for h in result["holes"]))

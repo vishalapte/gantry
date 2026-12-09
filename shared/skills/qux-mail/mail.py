@@ -70,7 +70,7 @@ Verbs
   dmarc    read the DMARC reports in the store, the mail sent to dmarc@ or dmarc+<tag>@ that the
            receiving server saw DKIM-signed by its From domain
            (aggregate XML zipped, gzipped or bare; RFC 6591 failure reports), and rank them: threats (failed DMARC and
-           delivered, or a sender that also passes), holes (p=none, pct below 100, sp=none,
+           delivered, or blocked though a report says it passes), holes (p=none, pct below 100, sp=none,
            senders passing on SPF alone, domains whose reports stopped), then statistics, which
            count the blocked attempts; read-only
   configure  set <domain>'s DNS at --dns-provider (porkbun, the default) for --service
@@ -461,13 +461,13 @@ def print_dmarc(result):
           f"{len(result['failure_reports'])} failure reports. Recent means {result['recent_since']} or later "
           f"(--days {result['recent_days']}).")
     print()
-    print("THREATS: senders that failed DMARC and were delivered, or that also pass; recent first")
+    print("THREATS: senders that failed DMARC and were delivered, or were blocked though a report says they pass; recent first")
     if result["threats"]:
         _table(["Sev", "Recent", "Domain", "Source IP", "Msgs", "Delivered", "Blocked", "First", "Last",
-                "Passed elsewhere", "DKIM/SPF domain", "Reported by"],
+                "Pass claimed by", "DKIM/SPF domain", "Reported by"],
                [[t["severity"], "yes" if t["recent"] else "no", t["domain"], t["source_ip"], t["messages"],
                  t["delivered"], t["quarantined"] + t["rejected"], t["first"], t["last"],
-                 "yes" if t["seen_passing"] else "no", ", ".join(t["senders"]), ", ".join(t["reporters"])]
+                 ", ".join(t["pass_claimed_by"]) or "-", ", ".join(t["senders"]), ", ".join(t["reporters"])]
                 for t in result["threats"]], right=(4, 5, 6))
     else:
         print("none")

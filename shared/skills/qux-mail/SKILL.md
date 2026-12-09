@@ -86,7 +86,7 @@ matches whole. A flag is its field's query (`--from X` is `from:(X)`), so the fl
 2. Read the whole output before writing anything; it takes about a minute on a large store.
 3. Lead with the verdict: the count of recent threats and high holes, or "nothing recent, no high holes".
 4. Report threats first, recent ones before old, as the output ranks them.
-5. For each threat, give the domain, source IP, messages, delivered, and last date.
+5. For each threat, give the domain, source IP, messages, delivered, last date, and who claimed a pass.
 6. Then report every failure report, then every hole with its severity and detail.
 7. Then give the statistics in at most five lines: totals, blocked attempts per domain, the busiest domains and reporters.
 8. IF the output lists OTHER DMARC MAIL, THEN name those messages; the verb reads no summary email.
@@ -98,10 +98,11 @@ matches whole. A flag is its field's query (`--from X` is `from:(X)`), so the fl
 
 **Why:** the reports are the messages whose To header names a dmarc@ or dmarc+<tag>@ address, on any domain;
 a report sent to any other address is not read. Anyone can send to that address, so a report is
-reviewed only when the receiving server saw a DKIM pass for its From domain; a forged one could
-mark a spoofer's IP as passing. A threat is a sender that failed DMARC while using the domain and that the owner can act on: "high"
-when a receiver delivered it, "low" when the same IP also passed (a legitimate sender failing some
-of the time, such as a forward). A stranger whose every message was quarantined or rejected is the
+reviewed only when the receiving server saw a DKIM pass for its From domain. A spoofer can sign a
+report too, so a pass in one is a claim: it never lowers a delivered threat. A threat is a sender
+that failed DMARC while using the domain and that the owner can act on: "high" when a receiver
+delivered it, "low" when every message was blocked but a report says the IP passes (perhaps the
+domain's own sender, turned away). Any other sender whose every message was blocked is the
 policy working: it is counted as blocked in the statistics, not as a threat.
 A hole whose newest evidence is over 60 days old is not reported, nor is a sender whose newest
 passing mail passed DKIM: a report describes its own day, and the hole may be fixed since.

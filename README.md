@@ -431,9 +431,11 @@ report kept in two mailboxes counts once. The output runs threats, failure repor
 then statistics: blocked attempts, and counts by domain, reporter, month and sender.
 
 - **Threat**: a source IP that failed DMARC for a domain and that the owner can act on.
-  `high` when a receiver delivered it, `low` when the same IP also passed for the domain (the
-  domain's own sender failing some of the time). Recent means within `--days` (default 30).
-- **Blocked**: a source that never passed and whose every message was quarantined or rejected.
+  `high` when a receiver delivered it, `low` when every message was quarantined or rejected but
+  a report says the IP passes (perhaps the domain's own sender, turned away). Anyone can sign a
+  report, so a pass never lowers a delivered threat: "Pass claimed by" shows the From domain of
+  the mail that claimed it, for the owner to judge. Recent means within `--days` (default 30).
+- **Blocked**: a source no report says passes, whose every message was quarantined or rejected.
   That is the policy working, so it is counted per domain in the statistics, not as a threat.
 - **Hole**: `p=none`, `pct` below 100, `sp=none`, a legitimate sender whose mail passed on SPF
   alone (a forward of it fails), or a domain with no report for 60 days. A policy is as
