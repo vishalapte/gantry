@@ -43,6 +43,7 @@ each one, and the skill uses only what it is given.
 | the sender config | `--senders FILE` | `ENINE_MAIL_SENDERS` | building a draft |
 | the drafts folder | `--drafts DIR` | `ENINE_MAIL_DRAFTS` | `draft`, `send`, `delete`, `settle` |
 | the sent log | `--sent FILE` | `ENINE_MAIL_SENT` | `draft` with no args, `send --apply`, `settle`; a reply's threading |
+| the log | `--log FILE` | `ENINE_MAIL_LOG` | every verb: each error caught, crash and refusal |
 
 1. Expect the variables to be set by the consumer's install, in the environment Claude Code runs in.
 2. IF the prompt names a path, THEN pass it as the flag; a flag wins over its variable.
@@ -74,6 +75,8 @@ them. A path guessed wrong reads or writes someone else's mail, so a missing one
 7. Show the owner what it prints. Ask nothing more: neither verb writes.
 8. IF the exit code is 1, THEN say that nothing matched, or that the id is not in the store.
 9. IF the exit code is 2, THEN report the refusal message; do not work around it.
+10. IF the output names files that could not be read, THEN name them and their errors to the owner.
+11. IF `resolve` found nothing and names such files, THEN say the message may be in one of them.
 
 **Why:** a substring search for a short term finds it inside longer words and buries the mail
 the owner wants. An address or a domain is a run of words joined by `@` and `.`, so it still
@@ -91,10 +94,11 @@ matches whole. A flag is its field's query (`--from X` is `from:(X)`), so the fl
 7. Then give the statistics in at most five lines: totals, blocked attempts per domain, the busiest domains and reporters.
 8. IF the output lists OTHER DMARC MAIL, THEN name those messages; the verb reads no summary email.
 9. IF the output lists UNAUTHENTICATED, THEN name those senders; their reports were not reviewed.
-10. IF a hole is a published policy, THEN say it is as of the report date, not today's DNS.
-11. IF the owner asks to fix a hole, THEN read the live record with `/qux-porkbun-domain` first.
-12. Change nothing yourself: the verb is read-only, and a DNS change is the owner's.
-13. IF the exit code is 2, THEN report the refusal message; do not work around it.
+10. IF the output lists UNREADABLE, THEN name those files: any report in them is missing from the review.
+11. IF a hole is a published policy, THEN say it is as of the report date, not today's DNS.
+12. IF the owner asks to fix a hole, THEN read the live record with `/qux-porkbun-domain` first.
+13. Change nothing yourself: the verb is read-only, and a DNS change is the owner's.
+14. IF the exit code is 2, THEN report the refusal message; do not work around it.
 
 **Why:** the reports are the messages whose To header names a dmarc@ or dmarc+<tag>@ address, on any domain;
 a report sent to any other address is not read. Anyone can send to that address, so a report is
@@ -119,6 +123,7 @@ means none of these.
 6. IF the owner chooses anything else, THEN stop and write nothing.
 7. After `--apply`, paste the final output and the exit code.
 8. For `pin --check`, report every `UNLOCKED` and `DANGLING` row; `--check` writes nothing.
+9. IF the output names files that could not be read or locked, THEN name each with its error.
 
 **Why:** a pinned file cannot be deleted until it is unpinned. Invoking the skill does not approve
 rows the owner has not seen.

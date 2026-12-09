@@ -1,17 +1,27 @@
 """Reading archived .eml files: the header, date, body and account helpers.
 
 Ported from delphi's core/eml.py. Stdlib only; reads no path of its own, the caller passes
-the mail root.
+the mail root. Every exception a helper here catches is logged as a fallback (mail_log),
+which writes only while mail.py runs a verb. delphi loads this file by path, with no mail_log
+beside it on sys.path, so this module never imports it: it logs through the one mail.py loaded.
 """
 
 import html
 import json
 import re
+import sys
 from datetime import timezone
 from email.header import decode_header, make_header
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
+
+
+def _fallback(step, exc, **what):
+    """Log an exception a helper caught and read around, when mail.py has loaded mail_log."""
+    log = sys.modules.get("mail_log")
+    if log is not None:
+        log.caught(step, exc, fallback=True, **what)
 
 _HEAD_CHUNK = 16384
 _HEAD_CAP = 1 << 20
@@ -76,8 +86,9 @@ def decode_hdr(raw):
         return ""
     try:
         return str(make_header(decode_header(raw))).strip()
-    except Exception:  # pylint: disable=broad-exception-caught
+    except Exception as exc:  # pylint: disable=broad-exception-caught
         # Malformed encoded-words raise a grab-bag of errors; never abort the walk.
+        _fallback("header", exc)
         return raw.strip()
 
 
@@ -102,13 +113,18 @@ def msg_date(msg):
     23:00 +0900 keeps its own day. search compares the IST day of the epoch instead
     (mail_search.IST).
     """
+    raw = ""
     try:
-        dt = parse_mail_date(msg.get("Date", ""))
+        raw = msg.get("Date", "")
+        if not str(raw).strip():
+            return None  # no Date: nothing to read, and nothing to log
+        dt = parse_mail_date(raw)
         if dt is None:
             return None
         return dt.timestamp(), dt.date().isoformat()
-    except Exception:  # pylint: disable=broad-exception-caught
+    except Exception as exc:  # pylint: disable=broad-exception-caught
         # parsedate_to_datetime raises varied errors on the many malformed dates.
+        _fallback("date", exc)
         return None
 
 
@@ -126,7 +142,8 @@ def _decode_part(part):
     """Decode one MIME part to text using its charset, errors='replace'."""
     try:
         payload = part.get_payload(decode=True)
-    except Exception:  # pylint: disable=broad-exception-caught
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        _fallback("part", exc)
         payload = None
     if not isinstance(payload, (bytes, bytearray)):
         content = part.get_payload()
@@ -134,7 +151,8 @@ def _decode_part(part):
     charset = part.get_content_charset() or "utf-8"
     try:
         return payload.decode(charset, errors="replace")
-    except (LookupError, TypeError):
+    except (LookupError, TypeError) as exc:
+        _fallback("charset", exc)
         return payload.decode("utf-8", errors="replace")
 
 
@@ -142,7 +160,8 @@ def body_text(msg):
     """The message body as text: prefer text/plain, else strip text/html."""
     try:
         part = msg.get_body(preferencelist=("plain", "html"))
-    except Exception:  # pylint: disable=broad-exception-caught
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        _fallback("body", exc)
         part = None
     if part is None:
         return ""
@@ -169,7 +188,8 @@ def _text_parts(part, depth=0):
         return []
     try:
         content = part.get_content()
-    except Exception:  # pylint: disable=broad-exception-caught
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        _fallback("part", exc)
         content = _decode_part(part)  # an unknown charset: decode with replacement instead
     return [{"type": ctype, "content": content, "attachment": part.is_attachment(),
              "filename": part.get_filename(), "depth": depth}]
@@ -194,8 +214,9 @@ def get_body(msg, type="text"):  # pylint: disable=redefined-builtin
     try:
         part = msg.get_body(preferencelist=(subtype,))
         return part.get_content() if part is not None else ""
-    except Exception:  # pylint: disable=broad-exception-caught
+    except Exception as exc:  # pylint: disable=broad-exception-caught
         # A malformed part or an unknown charset: no body of that type, never a crash.
+        _fallback("body", exc)
         return ""
 
 # A store before wicket's 2026-11-14 migration keeps <account>/archive/; reading it as the new

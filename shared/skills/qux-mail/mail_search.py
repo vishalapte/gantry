@@ -44,6 +44,7 @@ from email.parser import BytesParser, HeaderParser
 from pathlib import Path
 from typing import Union
 
+import mail_log
 import mail_store
 from mail_eml import account_dirs, body_text, decode_hdr, header_values, msg_date, read_head
 from mail_store import Refusal
@@ -449,32 +450,37 @@ def _decoded(msg: Message, field: str) -> str:
     return " ".join(decode_hdr(", ".join(values)).split())
 
 
-def read_headers(path: Path) -> _Message | None:
-    """The message's header view, or None when the file cannot be read or parsed."""
-    try:
-        head = read_head(path).decode("utf-8", errors="replace")
-        msg = HeaderParser(policy=policy.compat32).parsestr(head)
-        if not msg.keys():
-            return None
-        headers = {field: _decoded(msg, field) for field in HEADER_FIELDS}
-    except Exception:  # pylint: disable=broad-exception-caught
-        # A corrupt or unreadable file must not abort the walk; it is counted.
-        return None
-    when = msg_date(msg)
-    stamp: float | None = None
-    day: date | None = None
-    if when is not None:
+def read_headers(path: Path, unreadable: list | None = None) -> _Message | None:
+    """The message's header view, or None when the file cannot be read or parsed: then logged,
+    and listed in `unreadable` when given."""
+    with mail_log.reading(path):
         try:
-            day = datetime.fromtimestamp(when[0], IST).date()
-            stamp = when[0]
-        except (OverflowError, OSError, ValueError):
-            pass
-    return _Message(
-        headers=headers,
-        folded={k: v.casefold() for k, v in headers.items()},
-        stamp=stamp,
-        day=day,
-    )
+            head = read_head(path).decode("utf-8", errors="replace")
+            msg = HeaderParser(policy=policy.compat32).parsestr(head)
+            if not msg.keys():
+                return None
+            headers = {field: _decoded(msg, field) for field in HEADER_FIELDS}
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            # A corrupt or unreadable file must not abort the walk; it is counted.
+            skipped = mail_log.caught("file", exc, file=path)
+            if unreadable is not None:
+                unreadable.append(skipped)
+            return None
+        when = msg_date(msg)
+        stamp: float | None = None
+        day: date | None = None
+        if when is not None:
+            try:
+                day = datetime.fromtimestamp(when[0], IST).date()
+                stamp = when[0]
+            except (OverflowError, OSError, ValueError) as exc:
+                mail_log.caught("date", exc, fallback=True, file=path)
+        return _Message(
+            headers=headers,
+            folded={k: v.casefold() for k, v in headers.items()},
+            stamp=stamp,
+            day=day,
+        )
 
 
 def _attachment_names(msg: Message) -> list[str]:
@@ -541,7 +547,8 @@ def _term_words(value: str) -> tuple[bytes, ...] | None:
 def _read_lower(path: Path) -> bytes | None:
     try:
         return path.read_bytes().lower()
-    except OSError:
+    except OSError as exc:
+        mail_log.caught("file", exc, fallback=True, file=path)
         return None  # the full parse counts it as unparseable
 
 
@@ -593,17 +600,22 @@ def screen_for(term: Term):
     return screen
 
 
-def load_body(path: Path, view: _Message) -> bool:
-    """Parse the whole .eml into ``view``: its text body and attachment names."""
-    try:
-        with open(path, "rb") as fh:
-            msg = BytesParser(policy=policy.default).parse(fh)
-        view.body = body_text(msg).casefold()
-        view.filenames = _attachment_names(msg)
-    except Exception:  # pylint: disable=broad-exception-caught
-        # A part that will not decode must not abort the walk; it is counted.
-        return False
-    return True
+def load_body(path: Path, view: _Message, unreadable: list | None = None) -> bool:
+    """Parse the whole .eml into ``view``: its text body and attachment names. False when it
+    raises: then logged, and listed in `unreadable` when given."""
+    with mail_log.reading(path):
+        try:
+            with open(path, "rb") as fh:
+                msg = BytesParser(policy=policy.default).parse(fh)
+            view.body = body_text(msg).casefold()
+            view.filenames = _attachment_names(msg)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            # A part that will not decode must not abort the walk; it is counted.
+            skipped = mail_log.caught("file", exc, file=path)
+            if unreadable is not None:
+                unreadable.append(skipped)
+            return False
+        return True
 
 
 # --------------------------------------------------------------------------- #
@@ -741,7 +753,7 @@ def search(  # pylint: disable=too-many-arguments,too-many-locals
     """Every stored message matching all the given flags and the query, newest first.
 
     Reads the store and writes nothing. A file that cannot be read or parsed is
-    skipped and counted in ``unparseable``.
+    skipped, counted in ``unparseable``, logged and listed in ``unreadable``.
     """
     if limit < 1:
         raise Refusal(f"--limit must be at least 1, not {limit}")
@@ -756,13 +768,14 @@ def search(  # pylint: disable=too-many-arguments,too-many-locals
     accounts = _accounts(account, store)
     subjects = _subject_index(accounts) if _has_subject_term(term) else {}
     scanned = unparseable = 0
+    unreadable: list[dict] = []
     hits: list[tuple[str, Path, _Message]] = []
     for acct, path in _walk(accounts, lo, hi):
         scanned += 1
         subject = subjects.get(str(path))
         if subject is not None and evaluate(term, _manifest_view(subject)) is False:
             continue  # the subject its manifest row records rules it out: never read
-        view = read_headers(path)
+        view = read_headers(path, unreadable)
         if view is None:
             unparseable += 1
             continue
@@ -775,7 +788,7 @@ def search(  # pylint: disable=too-many-arguments,too-many-locals
                 if found == "nomatch":
                     view.filenames = None  # a shown row still counts its real attachments
         if verdict is None:
-            if not load_body(path, view):
+            if not load_body(path, view, unreadable):
                 unparseable += 1
                 continue
             verdict = bool(evaluate(term, view))
@@ -788,6 +801,7 @@ def search(  # pylint: disable=too-many-arguments,too-many-locals
     return {
         "scanned": scanned,
         "unparseable": unparseable,
+        "unreadable": unreadable,
         "matched": len(hits),
         "limit": limit,
         "rows": [_row(acct, path, view) for acct, path, view in hits[:limit]],

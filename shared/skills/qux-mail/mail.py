@@ -84,10 +84,13 @@ Verbs
 
 To file an .eml into the store: `wicket ingest --src FILE`. Only wicket writes there.
 
+One bad message never ends a run: search, resolve, pin and dmarc skip a message that raises
+anything, name it with its error, and log it (--log). A pin that cannot lock one file locks the rest.
+
 Exit
   0  done, nothing to do, or printed
   1  changes pending (a dry run), or something wrong found: nothing matched, a message-id not
-     in the store, an unlocked or dangling pin, a recent delivered DMARC
+     in the store, an unlocked or dangling pin, a file pin could not lock, a recent delivered DMARC
      threat or a high-severity DMARC hole, DNS not as the service needs it, a change held
      for --force, or the service not verifying it
   2  refused: a bad argument, a path not given, a missing mail store, a missing sender config,
@@ -104,6 +107,8 @@ that needs one that is not given refuses and names both.
                                          the rest
   --drafts DIR      ENINE_MAIL_DRAFTS    the drafts folder: <ID>/<EDIT>.eml and .json
   --sent FILE       ENINE_MAIL_SENT      the sent log, one JSON line per message sent
+  --log FILE        ENINE_MAIL_LOG       the log: each error caught, crash and refusal, one
+                                         line each, in wicket's log format; every verb
 
 Which verb needs which
   search, resolve, pin, dmarc    --store
@@ -125,6 +130,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mail_configure  # noqa: E402
 import mail_dmarc  # noqa: E402
+import mail_log  # noqa: E402
 import mail_paths  # noqa: E402
 import mail_search  # noqa: E402
 import mail_send  # noqa: E402
@@ -156,19 +162,33 @@ def print_search(result):
     more = f", newest {shown} shown (--limit)" if result["matched"] > shown else ""
     print(f"{result['matched']} matched{more}; {result['scanned']} .eml scanned, "
           f"{result['unparseable']} unparseable skipped.")
+    print_unreadable(result["unreadable"], found=bool(result["matched"]))
 
 
 def resolve(args, paths):
-    path = mail_store.resolve(args.message_id, paths.need("resolve", "store").store)
-    result = {"message_id": args.message_id, "path": str(path) if path else None}
+    unreadable = []
+    path = mail_store.resolve_many([args.message_id], paths.need("resolve", "store").store,
+                                   unreadable)[args.message_id]
+    result = {"message_id": args.message_id, "path": str(path) if path else None, "unreadable": unreadable}
     return result, 0 if path else 1
+
+
+def print_unreadable(unreadable, found=True):
+    """On stderr: each file or id that could not be read, and that it is in the log."""
+    if not unreadable:
+        return
+    may = "" if found else ", and it may be in one"
+    print(f"{len(unreadable)} could not be read{may} ({mail_log.where_logged()}):", file=sys.stderr)
+    for item in unreadable:
+        print(f"  {item.get('file') or item.get('attachment') or item.get('id')}  {item['error']}", file=sys.stderr)
 
 
 def print_resolve(result):
     if result["path"] is None:
         print(f"not found: {result['message_id']}", file=sys.stderr)
-        return
-    print(result["path"])
+    else:
+        print(result["path"])
+    print_unreadable(result["unreadable"], found=result["path"] is not None)
 
 
 # --- pin --------------------------------------------------------------------------------
@@ -193,10 +213,26 @@ def pin(args, paths):
         raise Refusal(f"{exc}; unavailable here") from exc
 
 
+def _each(paths, act, failed):
+    """The paths `act` returned true for; one that raises is logged, listed in `failed`, and skipped."""
+    done = []
+    for p in paths:
+        try:
+            if act(p):
+                done.append(p)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            failed.append(mail_log.caught("file", exc, file=p))
+    return done
+
+
 def lock(ids, store, *, check, apply):
-    """Each given id's stored file locked (`apply`), listed (a dry run) or checked."""
+    """Each given id's stored file locked (`apply`), listed (a dry run) or checked.
+
+    A file that cannot be checked or locked is skipped and listed in `unreadable`; the others
+    still lock, and the exit is 1. A file the search could not read is listed too."""
     ids = list(dict.fromkeys(ids))
-    hits = mail_store.resolve_many(ids, store)
+    unreadable = []
+    hits = mail_store.resolve_many(ids, store, unreadable)
     resolved, dangling = [], []
     for mid in ids:
         hit = hits[mid]
@@ -204,34 +240,46 @@ def lock(ids, store, *, check, apply):
             dangling.append(mid)
         else:
             resolved.append(hit)
-    unlocked = [p for p in resolved if not mail_store.is_locked(p)]
+    walked = len(unreadable)  # files the search skipped: they matter only to an id left dangling
+    already = _each(resolved, mail_store.is_locked, unreadable)
+    unlocked = [p for p in resolved if p not in already and str(p) not in {u.get("file") for u in unreadable}]
     if apply:
-        for p in unlocked:
-            mail_store.lock(p)
+        unlocked = _each(unlocked, lambda p: mail_store.lock(p) or True, unreadable)
     mode = "check" if check else "pin" if apply else "dry-run"
     result = {"mode": mode, "given": len(ids), "resolved": len(resolved),
-              "newly": [str(p.relative_to(store)) for p in unlocked], "already_locked": len(resolved) - len(unlocked),
-              "dangling": dangling}
+              "newly": [str(p.relative_to(store)) for p in unlocked], "already_locked": len(already),
+              "dangling": dangling, "unreadable": unreadable}
     pending = bool(unlocked) and not apply
-    return result, 1 if dangling or pending else 0
+    return result, 1 if dangling or pending or len(unreadable) > walked else 0
 
 
 def unpin(ids, store, *, apply):
-    """Each given id's stored file unlocked (`apply`), or listed (a dry run)."""
-    rows = []
-    hits = mail_store.resolve_many(list(dict.fromkeys(ids)), store)
+    """Each given id's stored file unlocked (`apply`), or listed (a dry run); one that fails is
+    listed in `unreadable` and the others still unlock."""
+    rows, unreadable = [], []
+    hits = mail_store.resolve_many(list(dict.fromkeys(ids)), store, unreadable)
+    walked = len(unreadable)
     for mid, hit in hits.items():
-        locked = mail_store.is_locked(hit) if hit else None
+        try:
+            locked = mail_store.is_locked(hit) if hit else None
+            if apply and locked:
+                mail_store.unlock(hit)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            unreadable.append(mail_log.caught("file", exc, file=hit))
+            continue
         rows.append({"message_id": mid, "path": str(hit.relative_to(store)) if hit else None, "locked": locked})
-        if apply and locked:
-            mail_store.unlock(hit)
     result = {"mode": "unpin" if apply else "unpin dry-run", "unpinned": rows,
-              "unresolved": sum(1 for r in rows if r["path"] is None)}
+              "unresolved": sum(1 for r in rows if r["path"] is None), "unreadable": unreadable}
     pending = any(r["locked"] for r in rows) and not apply
-    return result, 1 if result["unresolved"] or pending else 0
+    return result, 1 if result["unresolved"] or pending or len(unreadable) > walked else 0
 
 
 def print_pin(result):
+    _print_pin(result)
+    print_unreadable(result["unreadable"], found=not (result.get("dangling") or result.get("unresolved")))
+
+
+def _print_pin(result):
     if result["mode"] in ("unpin", "unpin dry-run"):
         verb = "unlocked" if result["mode"] == "unpin" else "would unlock"
         for row in result["unpinned"]:
@@ -520,6 +568,10 @@ def print_dmarc(result):
         print("UNAUTHENTICATED: sent to a dmarc address, but the receiver saw no DKIM pass for the From "
               "domain; not reviewed")
         _table(["From", "Messages"], [[u["from"], u["messages"]] for u in stats["unauthenticated"]], right=(1,))
+    if result["unreadable"]:
+        print()
+        print(f"UNREADABLE: skipped, so any report in them is missing above; {mail_log.where_logged()}")
+        _table(["File", "Error"], [[u["file"], u["error"]] for u in result["unreadable"]])
     if result["other_dmarc_mail"]:
         print()
         print("OTHER DMARC MAIL: names DMARC but holds no report; read it yourself")
@@ -592,15 +644,15 @@ def _message_args(p):
 
 # The path flags each verb accepts after it: those it can use (see "Which verb needs which").
 VERB_PATHS = {
-    "search": ("store",),
-    "resolve": ("store",),
-    "pin": ("store",),
-    "draft": ("senders", "drafts", "sent", "store"),
-    "send": ("senders", "drafts", "sent", "store"),
-    "delete": ("drafts",),
-    "settle": ("drafts", "sent"),
-    "dmarc": ("store",),
-    "configure": (),
+    "search": ("store", "log"),
+    "resolve": ("store", "log"),
+    "pin": ("store", "log"),
+    "draft": ("senders", "drafts", "sent", "store", "log"),
+    "send": ("senders", "drafts", "sent", "store", "log"),
+    "delete": ("drafts", "log"),
+    "settle": ("drafts", "sent", "log"),
+    "dmarc": ("store", "log"),
+    "configure": ("log",),
 }
 
 VERBS = {
@@ -667,16 +719,25 @@ def main(argv=None):
         return 2
     args = parser().parse_args(argv)
     compute, render = VERBS[args.verb]
+    paths = mail_paths.resolve(args)
+    mail_log.start(args.verb, paths.log)
     try:
-        result, code = compute(args, mail_paths.resolve(args))
-    except Refusal as err:
-        print(f"refused: {err}", file=sys.stderr)
-        return 2
-    if args.json:
-        print(json.dumps(result, indent=2, ensure_ascii=False))
-    else:
-        render(result)
-    return code
+        try:
+            result, code = compute(args, paths)
+        except Refusal as err:
+            mail_log.refused(2, str(err))
+            print(f"refused: {err}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            render(result)
+        return code
+    except Exception as exc:
+        mail_log.crashed(exc)  # then Python prints the traceback, as before
+        raise
+    finally:
+        mail_log.stop()
 
 
 if __name__ == "__main__":

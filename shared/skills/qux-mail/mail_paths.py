@@ -1,4 +1,4 @@
-"""Where mail.py reads and writes: four paths, each from a flag or an environment variable.
+"""Where mail.py reads and writes: five paths, each from a flag or an environment variable.
 
 The one home for them. None has a built-in default: the consumer that installs the skill sets
 the variables, or the caller passes the flags, and a verb that needs a path neither gives
@@ -18,17 +18,19 @@ NAMES = {
     "senders": ("--senders", "ENINE_MAIL_SENDERS", "FILE", "the sender config (TOML)"),
     "drafts": ("--drafts", "ENINE_MAIL_DRAFTS", "DIR", "the drafts folder"),
     "sent": ("--sent", "ENINE_MAIL_SENT", "FILE", "the sent log (JSON Lines)"),
+    "log": ("--log", "ENINE_MAIL_LOG", "FILE", "the log: each error caught, crash and refusal, one line each"),
 }
 
 
 @dataclass(frozen=True)
 class Paths:
-    """The four paths as resolved; None where neither the flag nor the variable gives one."""
+    """The five paths as resolved; None where neither the flag nor the variable gives one."""
 
     store: Path | None = None
     senders: Path | None = None
     drafts: Path | None = None
     sent: Path | None = None
+    log: Path | None = None
 
     def need(self, verb, *names):
         """Refuse, naming each missing path's flag and variable, unless all of `names` are set."""

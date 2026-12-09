@@ -338,9 +338,9 @@ class AttachmentPrefilter(MailCase):
         self.parsed = []
         real = self.full_parse = search_module.load_body
 
-        def recording(path, view):
+        def recording(path, view, *rest):
             self.parsed.append(path.stem)
-            return real(path, view)
+            return real(path, view, *rest)
 
         patcher = mock.patch.object(search_module, "load_body", recording)
         patcher.start()
@@ -455,9 +455,9 @@ class SearchManifest(MailCase):
         self.read = []
         real = search_module.read_headers
 
-        def counting(path):
+        def counting(path, *rest):
             self.read.append(path.stem)
-            return real(path)
+            return real(path, *rest)
 
         patcher = mock.patch.object(search_module, "read_headers", counting)
         patcher.start()

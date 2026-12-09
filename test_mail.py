@@ -16,11 +16,14 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -31,7 +34,10 @@ store = sys.modules["mail_store"]
 search_module = sys.modules["mail_search"]
 send_module = sys.modules["mail_send"]
 paths_module = sys.modules["mail_paths"]
-MODULES = (mail, store, search_module, send_module, sys.modules["mail_eml"], paths_module, sys.modules["mail_dmarc"])
+MODULES = (mail, store, search_module, send_module, sys.modules["mail_eml"], paths_module, sys.modules["mail_dmarc"],
+           sys.modules["mail_log"])
+log_module = sys.modules["mail_log"]
+DEEP = "(" * 5000 + ")" * 5000  # nested past Python's recursion limit: its address parser raises
 
 OWNER = "owner@example.com"
 MSGID = "test-0001@mail.example.com"
@@ -57,7 +63,7 @@ def local_zone(name):
 class MailCase(unittest.TestCase):
     """A temp dir holding every path the scripts touch.
 
-    The four paths are given the way a consumer gives them, by ENINE_MAIL_* variables, and
+    The five paths are given the way a consumer gives them, by ENINE_MAIL_* variables, and
     any such variable already in the environment is removed first, so no test reads a real path.
     """
 
@@ -68,9 +74,10 @@ class MailCase(unittest.TestCase):
         self.senders = self.tmp / "senders.toml"
         self.drafts = self.tmp / "out" / "drafts"
         self.sent = self.tmp / "out" / "sent.jsonl"
+        self.log = self.tmp / "state" / "log" / "qux-mail.log"
         environ = {key: value for key, value in os.environ.items() if not key.startswith("ENINE_MAIL_")}
         environ.update(ENINE_MAIL_STORE=str(self.root), ENINE_MAIL_SENDERS=str(self.senders), ENINE_MAIL_DRAFTS=str(self.drafts),
-                       ENINE_MAIL_SENT=str(self.sent))
+                       ENINE_MAIL_SENT=str(self.sent), ENINE_MAIL_LOG=str(self.log))
         patcher = mock.patch.dict(os.environ, environ, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -81,6 +88,11 @@ class MailCase(unittest.TestCase):
         path.parent.mkdir(parents=True)
         path.write_bytes(eml(OWNER, "bob@example.org"))
         return path
+
+    def logged(self, event=None):
+        """The log's lines, those naming `event=` when given."""
+        lines = self.log.read_text().splitlines() if self.log.exists() else []
+        return [line for line in lines if event is None or f" event={event} " in line]
 
     def resolve(self, message_id):
         return store.resolve(message_id, self.root)
@@ -145,8 +157,8 @@ class Isolation(MailCase):
 
 
 VARIABLES = {"store": "ENINE_MAIL_STORE", "senders": "ENINE_MAIL_SENDERS",
-             "drafts": "ENINE_MAIL_DRAFTS", "sent": "ENINE_MAIL_SENT"}
-FLAGS = {"store": "--store", "senders": "--senders", "drafts": "--drafts", "sent": "--sent"}
+             "drafts": "ENINE_MAIL_DRAFTS", "sent": "ENINE_MAIL_SENT", "log": "ENINE_MAIL_LOG"}
+FLAGS = {"store": "--store", "senders": "--senders", "drafts": "--drafts", "sent": "--sent", "log": "--log"}
 SENDER_CONFIG = '[defaults]\nregion = "us-east-1"\n[domains."example.org"]\nprofile = "p"\n'
 
 
@@ -470,6 +482,185 @@ class PinHarvested(MailCase):
         self.assertTrue(store.is_locked(one) and store.is_locked(two))
         self.assertEqual(self.run_cli("pin", "--unpin", "pin-0001@mail.example.org", "--apply")[0], 0)
         self.assertFalse(store.is_locked(one))
+
+
+class OneBadMessage(MailCase):
+    """A message that makes Python's email parser raise is skipped, named and logged; the run ends."""
+
+    harvested = ResolveByHeader.harvested
+
+    def setUp(self):
+        super().setUp()
+        # sorted first, so the walk meets it before the good one
+        self.junk = self.harvested("aaaa000000000001", f" {DEEP} <junk@x.example>".encode())
+        self.good = self.harvested("aaaa000000000002", b" <good@x.example>")
+
+    def test_resolve_finds_the_good_one_past_it_and_names_it(self):
+        code, out, err = self.run_cli("resolve", "good@x.example")
+        self.assertEqual((code, out.strip()), (0, str(self.good)), err)
+        self.assertIn(str(self.junk), err)
+        code, _, err = self.run_cli("resolve", "absent@x.example")
+        self.assertEqual(code, 1)
+        self.assertIn("could not be read, and it may be in one", err)
+        (line, _) = self.logged("resolve.file")
+        self.assertIn(f"level=warning event=resolve.file outcome=unreadable file={self.junk} "
+                      f"from=alice@example.org to={OWNER} error=RecursionError at=mail_store.py:", line)
+        self.assertRegex(line, r" at=mail_store\.py:\d+$")
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "mail pin needs macOS chflags")
+    def test_pin_locks_the_good_one_past_it(self):
+        code, out, err = self.run_cli("pin", "good@x.example", "--apply")
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(store.is_locked(self.good))
+        self.assertIn(str(self.junk), err)
+        self.assertEqual(len(self.logged("pin.file")), 1)
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "mail pin needs macOS chflags")
+    def test_a_lock_that_fails_is_named_and_the_others_still_lock(self):
+        other = self.harvested("aaaa000000000003", b" <other@x.example>")
+        real = store.lock
+
+        def lock(path):
+            if path == self.good:
+                raise PermissionError("denied")
+            real(path)
+
+        with mock.patch.object(store, "lock", side_effect=lock):
+            code, out, err = self.run_cli("pin", "good@x.example", "other@x.example", "--apply")
+        self.assertEqual(code, 1, out + err)
+        self.assertTrue(store.is_locked(other))
+        self.assertFalse(store.is_locked(self.good))
+        self.assertIn(f"{self.good}  PermissionError: denied", err)
+
+    def test_a_reply_to_a_message_past_it_is_still_threaded(self):
+        found = store.resolve_many(["good@x.example"], self.root)
+        self.assertEqual(found["good@x.example"], self.good)
+
+    def test_search_names_a_file_it_could_not_read(self):
+        with mock.patch.object(search_module, "_decoded", side_effect=ValueError("bad header")):
+            code, out, err = self.run_cli("search", "--subject", "hi")
+        self.assertEqual(code, 1)
+        self.assertIn("2 unparseable skipped", out)
+        self.assertIn(f"{self.junk}  ValueError: bad header", err)
+        self.assertEqual(len(self.logged("search.file")), 2)
+
+    def test_a_value_read_another_way_is_logged_as_a_fallback(self):
+        bad = self.harvested("aaaa000000000004", b" <bad-date@x.example>", extra=b"Date: +0530\r\n")
+        self.assertEqual(self.run_cli("search", "--subject", "hi")[0], 0)
+        (line,) = self.logged("search.date")
+        self.assertIn(f"level=info event=search.date outcome=fallback file={bad} "
+                      f"from=alice@example.org to={OWNER} error=ValueError at=mail_eml.py:", line)
+        self.assertNotIn("0530", line)  # the date is the message's, not the log's
+
+    def test_a_typed_id_that_raises_is_named_on_screen_and_logged_without_it(self):
+        code, _, err = self.run_cli("resolve", DEEP)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{DEEP}  RecursionError: maximum recursion depth exceeded", err)
+        (line,) = self.logged("resolve.id")
+        self.assertRegex(line, r"level=warning event=resolve\.id outcome=unreadable error=RecursionError "
+                               r"at=mail_store\.py:\d+$")
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "mail pin needs macOS chflags")
+    def test_an_unpin_that_fails_is_named_and_the_others_still_unlock(self):
+        other = self.harvested("aaaa000000000003", b" <other@x.example>")
+        self.assertEqual(self.run_cli("pin", "good@x.example", "other@x.example", "--apply")[0], 0)
+        real = store.unlock
+
+        def unlock(path):
+            if path == self.good:
+                raise PermissionError("denied")
+            real(path)
+
+        with mock.patch.object(store, "unlock", side_effect=unlock):
+            code, out, err = self.run_cli("pin", "--unpin", "good@x.example", "other@x.example", "--apply")
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse(store.is_locked(other))
+        self.assertTrue(store.is_locked(self.good))
+        self.assertIn(f"{self.good}  PermissionError: denied", err)
+        self.assertIn(f"event=pin.file outcome=unreadable file={self.good} from=alice@example.org "
+                      f"to={OWNER} error=PermissionError", self.logged("pin.file")[-1])
+
+    def test_a_manifest_line_that_does_not_parse_is_logged_by_its_shard(self):
+        shard = write_manifest(self.root / OWNER, [], tail="not json\n")
+        self.assertEqual(self.run_cli("resolve", "good@x.example")[0], 0)
+        (line,) = self.logged("resolve.manifest")
+        self.assertRegex(line, rf"outcome=unreadable file={re.escape(str(shard))} error=JSONDecodeError "
+                               r"at=mail_store\.py:\d+$")
+
+    def test_no_line_holds_mail_content(self):
+        """A subject, body, header or date value, or an exception's message, never reaches the log."""
+        self.harvested("aaaa000000000004", b" <bad-date@x.example>", extra=b"Date: SECRETDATE +0530\r\n",
+                       body=b"SECRETBODY")
+        with mock.patch.object(search_module, "_attachment_names", side_effect=ValueError("SECRETPART")):
+            self.run_cli("search", "--query", "SECRETBODY")
+        with mock.patch.object(search_module, "msg_date", side_effect=KeyError("SECRETCRASH")), \
+                self.assertRaises(KeyError):
+            self.run_cli("search", "--subject", "hi")
+        text = self.log.read_text()
+        self.assertEqual(len(self.logged("search.file")), 3)  # junk, good and bad-date, each by its file
+        for secret in ("SECRET", "maximum recursion", "((("):
+            self.assertNotIn(secret, text)
+        crash = self.logged("qux-mail.end")[-1]  # the crash names the message it was reading
+        self.assertIn(f"outcome=crashed file={self.junk} from=alice@example.org to={OWNER} error=KeyError "
+                      "at=mail_search.py:", crash)
+
+    def test_nothing_is_logged_outside_mail_py(self):
+        store.resolve_many(["good@x.example"], self.root)
+        self.assertFalse(self.log.exists())
+
+
+class Log(MailCase):
+    """Each refusal, crash and caught error is one line in wicket's log format (wicket's README, "Logs")."""
+
+    def test_a_line_has_wickets_shape(self):
+        created = datetime(2026, 11, 15, 13, 0, 3, tzinfo=timezone.utc).timestamp()
+        with local_zone("America/New_York"):
+            line = log_module.line("info", "fetch.search", {"matched": 40, "got": 23, "candidates": 17},
+                                   created=created, pid=41205, host="vulcan.local")
+        # wicket's README: 2026-11-15T08:00:03-05:00 vulcan wicket[41205]: account=you@gmail.com level=info
+        # event=fetch.search matched=40 got=23 candidates=17 (qux-mail has no account)
+        self.assertEqual(line, "2026-11-15T08:00:03-05:00 vulcan qux-mail[41205]: "
+                               "level=info event=fetch.search matched=40 got=23 candidates=17")
+
+    def test_a_value_is_quoted_and_escaped_so_it_never_breaks_the_line(self):
+        line = log_module.line("info", "x.y", {"error": 'a "b"\nc\\d\u2028', "none": None, "empty": "", "on": True},
+                               created=0, pid=1, host="h")
+        self.assertTrue(line.endswith(' level=info event=x.y error="a \\"b\\"\\nc\\\\d\\u2028" on=true'), line)
+
+    def test_a_refusal_and_a_crash_are_logged(self):
+        code, _, _ = self.run_cli("resolve", "x@example.org", "--store", str(self.tmp / "nowhere"))
+        self.assertEqual(code, 2)
+        (line,) = self.logged("qux-mail.end")
+        self.assertIn(f'level=error event=qux-mail.end outcome=refused exit=2 error="no mail root at {self.tmp}', line)
+
+        def boom(args, paths):
+            raise KeyError("boom")
+
+        with mock.patch.dict(mail.VERBS, {"resolve": (boom, mail.print_resolve)}), self.assertRaises(KeyError):
+            self.run_cli("resolve", "x@example.org")
+        line = self.logged("qux-mail.end")[-1]
+        self.assertIn("level=critical event=qux-mail.end outcome=crashed error=KeyError at=mail.py:", line)
+        self.assertRegex(line, r" at=mail\.py:\d+$")
+        self.assertEqual((self.log.stat().st_mode & 0o777, self.log.parent.stat().st_mode & 0o777), (0o600, 0o700))
+
+    def test_a_log_that_cannot_be_written_warns_and_the_run_goes_on(self):
+        blocker = self.tmp / "a-file"
+        blocker.write_text("")
+        for environ, warning in (({"ENINE_MAIL_LOG": str(blocker / "x.log")}, "could not write the log"),
+                                 ({"ENINE_MAIL_LOG": ""}, "nothing logged: pass --log FILE or set ENINE_MAIL_LOG")):
+            with mock.patch.dict(os.environ, environ):
+                code, _, err = self.run_cli("resolve", "x@example.org", "--store", str(self.tmp / "nowhere"))
+            self.assertEqual(code, 2)
+            self.assertIn(warning, err)
+            self.assertIn("refused: no mail root", err)
+
+    def test_mail_eml_loads_by_path_as_delphi_loads_it(self):
+        code = ("import importlib.util, sys; s = importlib.util.spec_from_file_location('mail_eml', sys.argv[1]); "
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                "print(m.decode_hdr('=?x?Q?y?='), m.msg_date(None) is None, 'mail_log' in sys.modules)")
+        done = subprocess.run([sys.executable, "-I", "-c", code, sys.modules["mail_eml"].__file__],
+                              capture_output=True, text=True, check=False)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "=?x?Q?y?= True False"), done.stderr)
 
 
 @unittest.skipUnless(hasattr(os, "chflags"), "mail pin needs macOS chflags")

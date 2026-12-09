@@ -6,7 +6,8 @@ wicket's (ADR-MAIL, 2026-11-14), and only wicket files into it (`wicket ingest`)
     <store>/<account>/messages/<YYYY>/<MM>/<stem>.eml
 
 There are no folders. resolve finds a message through wicket's manifest (the row's `stem`), else
-by the Message-ID inside each file.
+by the Message-ID inside each file. A file, manifest shard or id that cannot be read is
+skipped, logged (mail_log) and listed in `unreadable`: one bad message never ends the walk.
 
 No path lives here: every function that touches the store takes it as `store` (mail_paths.py is
 the paths' one home).
@@ -18,6 +19,7 @@ import os
 import stat
 import sys
 
+import mail_log
 from mail_eml import LEGACY_ARCHIVE, UNMIGRATED, header_values, read_head, store_dirs
 
 
@@ -46,8 +48,11 @@ def resolve(message_id, store):
     return resolve_many([message_id], store)[message_id]
 
 
-def resolve_many(message_ids, store):
+def resolve_many(message_ids, store, unreadable=None):
     """{message-id: the stored .eml holding it in `store`, or None}.
+
+    Each file or id that could not be read is appended to `unreadable` (a list, when given) as
+    {"file" or "id", "error"}: a None may then be in one of them.
 
     Answered in two passes, the second only for the ids the first left open:
       1. wicket's manifests: a row whose id is the id, not excluded, whose `stem` names a file
@@ -67,8 +72,15 @@ def resolve_many(message_ids, store):
         raise Refusal(f"no mail root at {store}")
     for account_dir in store_dirs(store):
         _refuse_unmigrated(account_dir)
-    normalized = {mid: normalize_message_id(mid) for mid in found}
-    answered = _from_manifests({n for n in normalized.values() if n}, manifest_stores(store))
+    unreadable = [] if unreadable is None else unreadable
+    normalized = {}
+    for mid in found:
+        try:
+            normalized[mid] = normalize_message_id(mid)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            unreadable.append(mail_log.caught("id", exc, id=mid))
+            normalized[mid] = None
+    answered = _from_manifests({n for n in normalized.values() if n}, manifest_stores(store), unreadable)
     for mid, key in normalized.items():
         found[mid] = answered.get(key)
     wanted = {}  # normalized id -> the given ids that normalize to it
@@ -76,7 +88,7 @@ def resolve_many(message_ids, store):
         if path is None and normalized[mid]:
             wanted.setdefault(normalized[mid], []).append(mid)
     if wanted:
-        _match_headers(sorted(store.glob(MESSAGES_GLOB)), wanted, found)
+        _match_headers(sorted(store.glob(MESSAGES_GLOB)), wanted, found, unreadable)
     return found
 
 
@@ -101,12 +113,14 @@ def manifest_rows(store_dir):
     for shard in sorted((store_dir / MANIFEST_DIRNAME).glob("*.jsonl")):
         try:
             text = shard.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        except OSError as exc:
+            mail_log.caught("manifest", exc, file=shard)
             continue
         for line in text.splitlines():
             try:
                 row = json.loads(line)
-            except ValueError:
+            except ValueError as exc:
+                mail_log.caught("manifest", exc, file=shard)
                 continue
             if isinstance(row, dict):
                 yield row
@@ -119,7 +133,7 @@ def manifest_stores(store):
     return [d for d in store_dirs(store) if (d / MANIFEST_DIRNAME).is_dir()]
 
 
-def _from_manifests(keys, account_dirs):
+def _from_manifests(keys, account_dirs, unreadable):
     """{normalized id: its stored file} for the ids the manifests answer, each verified.
 
     A row's id is wicket's key, made by the same normalization as ours; a second copy's id is
@@ -137,23 +151,30 @@ def _from_manifests(keys, account_dirs):
     answered = {}
     for key, paths in candidates.items():
         for path in sorted(paths):
-            if key in message_ids_in(path):
+            if key in _ids_or_skip(path, unreadable):
                 answered[key] = path
                 break
     return answered
 
 
 def message_ids_in(path):
-    """The normalized Message-IDs in a file's header block; none when it cannot be read."""
-    try:
-        low = read_head(path).lower()
-    except OSError:
-        return set()
+    """The normalized Message-IDs in a file's header block; raises when it cannot be read."""
+    low = read_head(path).lower()
     return {normalize_message_id(value.decode("utf-8", errors="replace"))
             for value in header_values(low, (b"message-id",))}
 
 
-def _match_headers(files, wanted, found):
+def _ids_or_skip(path, unreadable):
+    """message_ids_in(path), or none when it raises: then logged and listed in `unreadable`."""
+    try:
+        with mail_log.reading(path):
+            return message_ids_in(path)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        unreadable.append(mail_log.caught("file", exc, file=path))
+        return set()
+
+
+def _match_headers(files, wanted, found, unreadable):
     """Fill `found` for each wanted id from the first file whose Message-ID header is it.
 
     Each file's header block is read and its Message-ID values taken from the raw bytes, folds
@@ -163,7 +184,7 @@ def _match_headers(files, wanted, found):
     for path in files:
         if not wanted:
             return
-        for normalized in message_ids_in(path):
+        for normalized in _ids_or_skip(path, unreadable):
             for mid in wanted.pop(normalized, ()):
                 found[mid] = path
 

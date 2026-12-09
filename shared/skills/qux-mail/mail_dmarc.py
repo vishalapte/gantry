@@ -16,8 +16,8 @@ was quarantined or rejected is the policy working, and is counted with the stati
 blocked. Then holes: a published policy that lets spoofed mail through, and legitimate senders
 whose pass rests on one mechanism. Then the statistics.
 
-Every report is untrusted input: decompressed size is capped and a part that will not parse is
-counted, never fatal.
+Every report is untrusted input: decompressed size is capped, and a message or attachment that
+raises anything is counted, logged (mail_log) and listed in `unreadable`, never fatal.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ from email.utils import getaddresses, parseaddr
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+import mail_log
 from mail_eml import decode_hdr, header_values, parse_mail_date, read_head
 from mail_search import _accounts, _walk, parse_day
 from mail_store import Refusal
@@ -192,9 +193,12 @@ def _text(node, path):
 
 
 def _utc_day(epoch: str) -> str:
+    if not epoch.strip():
+        return ""
     try:
         return datetime.fromtimestamp(int(epoch), timezone.utc).date().isoformat()
-    except (ValueError, OverflowError, OSError):
+    except (ValueError, OverflowError, OSError) as exc:
+        mail_log.caught("date", exc, fallback=True)
         return ""
 
 
@@ -280,91 +284,95 @@ def collect(store: Path, account=None, lo: date | None = None,  # pylint: disabl
     aggregates: dict[tuple, dict] = {}
     failures: list[dict] = []
     others: list[dict] = []
+    unreadable: list[dict] = []
     for acct, path in _walk(accounts, lo, hi):
         scanned += 1
-        try:
-            head = read_head(path)
-        except OSError:
+        try:  # one message that raises anything is skipped, logged and listed: never the end of the run
+            with mail_log.reading(path):
+                head = read_head(path)
+                if not sent_to_dmarc(head):
+                    continue
+                candidates += 1
+                sender, trusted = authenticated(head)
+                if not trusted:
+                    unauthenticated[sender or "(no From)"] += 1
+                    continue
+                src = str(path)
+                with open(path, "rb") as fh:
+                    msg = BytesParser(policy=policy.compat32).parse(fh)
+                held = 0
+                for blob in _reports_in(msg):
+                    if isinstance(blob, Exception):
+                        unparseable += 1
+                        unreadable.append(mail_log.caught("attachment", blob, file=path))
+                        continue
+                    try:
+                        report = parse_aggregate(blob)
+                    except Exception as exc:  # pylint: disable=broad-exception-caught
+                        unparseable += 1
+                        unreadable.append(mail_log.caught("attachment", exc, file=path))
+                        continue
+                    if report is None:
+                        continue
+                    held += 1
+                    # org is only what the report calls itself; signer is the domain its mail is signed for
+                    report["signer"] = sender.rpartition("@")[2]
+                    key = (report["signer"], report["org"],
+                           report["report_id"] or (report["begin"], report["end"], report["domain"]))
+                    if key in aggregates:
+                        duplicates += 1
+                        continue
+                    report["account"], report["src"] = acct, src
+                    aggregates[key] = report
+                for failure in parse_failure(msg):
+                    failure.update(account=acct, src=src, reporter=decode_hdr(msg.get("From", "")),
+                                   date=_day(msg, failure["arrival"]))
+                    failures.append(failure)
+                    held += 1
+                subject = decode_hdr(msg.get("Subject", ""))
+                if not held and _DMARC_WORD.search(subject):
+                    others.append({"date": _day(msg),
+                                   "from": " ".join(decode_hdr(msg.get("From", "")).split()),
+                                   "subject": " ".join(subject.split()), "account": acct, "src": src})
+        except Exception as exc:  # pylint: disable=broad-exception-caught
             unparseable += 1
-            continue
-        if not sent_to_dmarc(head):
-            continue
-        candidates += 1
-        sender, trusted = authenticated(head)
-        if not trusted:
-            unauthenticated[sender or "(no From)"] += 1
-            continue
-        src = str(path)
-        try:
-            with open(path, "rb") as fh:
-                msg = BytesParser(policy=policy.compat32).parse(fh)
-            held = 0
-            for blob in _reports_in(msg):
-                if blob is None:
-                    unparseable += 1
-                    continue
-                try:
-                    report = parse_aggregate(blob)
-                except (ET.ParseError, ValueError):
-                    unparseable += 1
-                    continue
-                if report is None:
-                    continue
-                held += 1
-                # org is only what the report calls itself; signer is the domain its mail is signed for
-                report["signer"] = sender.rpartition("@")[2]
-                key = (report["signer"], report["org"],
-                       report["report_id"] or (report["begin"], report["end"], report["domain"]))
-                if key in aggregates:
-                    duplicates += 1
-                    continue
-                report["account"], report["src"] = acct, src
-                aggregates[key] = report
-            for failure in parse_failure(msg):
-                failure.update(account=acct, src=src, reporter=decode_hdr(msg.get("From", "")),
-                               date=_day(msg, failure["arrival"]))
-                failures.append(failure)
-                held += 1
-            subject = decode_hdr(msg.get("Subject", ""))
-            if not held and _DMARC_WORD.search(subject):
-                others.append({"date": _day(msg),
-                               "from": " ".join(decode_hdr(msg.get("From", "")).split()),
-                               "subject": " ".join(subject.split()), "account": acct, "src": src})
-        except (zipfile.BadZipFile, OSError, EOFError, ET.ParseError, ValueError, LookupError,
-                RuntimeError):
-            unparseable += 1  # a report that will not open is counted, never fatal
+            unreadable.append(mail_log.caught("file", exc, file=path))
     reports = [r for r in aggregates.values() if _in_range(r["end"], lo, hi)]
     failures = [f for f in failures if _in_range(f["date"], lo, hi)]
     others = sorted((o for o in others if _in_range(o["date"], lo, hi)), key=lambda o: o["date"], reverse=True)
     return {
         "scanned": scanned, "candidates": candidates, "unparseable": unparseable,
-        "duplicates": duplicates, "reports": reports, "failures": failures, "others": others,
+        "duplicates": duplicates, "unreadable": unreadable, "reports": reports, "failures": failures, "others": others,
         "unauthenticated": sorted(({"from": a, "messages": n} for a, n in unauthenticated.items()),
                                   key=lambda r: (-r["messages"], r["from"])),
     }
 
 
 def _reports_in(msg):
-    """Each XML document in the message, or None for an attachment that would not open.
+    """Each XML document in the message, or the exception for an attachment that would not open.
 
     One bad attachment does not hide the good ones beside it. zipfile raises RuntimeError for an
-    encrypted member, and its subclass NotImplementedError for a method it lacks, such as deflate64.
+    encrypted member, and its subclass NotImplementedError for a method it lacks, such as deflate64;
+    any other exception is skipped the same way.
     """
     for data in _xml_blobs(msg):
         try:
             yield from _part_xml(data)
-        except (zipfile.BadZipFile, OSError, EOFError, ValueError, RuntimeError):
-            yield None
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            yield exc
 
 
 def _day(msg, arrival: str = "") -> str:
     """The UTC day of a failure report's Arrival-Date, else of the message's Date; "" for neither."""
     for raw in (arrival, msg.get("Date", "")):
+        if not str(raw or "").strip():
+            continue
         try:
             when = parse_mail_date(raw)
             if when is not None:
                 return when.astimezone(timezone.utc).date().isoformat()
-        except (TypeError, ValueError, IndexError, OverflowError):  # OverflowError: past 9999 in UTC
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            mail_log.caught("date", exc, fallback=True)
             continue
     return ""
 
@@ -619,6 +627,7 @@ def dmarc(*, store: Path, account=None, domain=None, after=None,  # pylint: disa
         "scanned": found["scanned"],
         "candidates": found["candidates"],
         "unparseable": found["unparseable"],
+        "unreadable": found["unreadable"],
         "duplicates": found["duplicates"],
         "unauthenticated": sum(r["messages"] for r in found["unauthenticated"]),
         "threats": threats(sources),

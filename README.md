@@ -460,6 +460,7 @@ refuses and names both.
 | `ENINE_MAIL_SENDERS` | `--senders FILE` | the sender config | `draft` and `send` with message arguments; `qux-aws-ses` |
 | `ENINE_MAIL_DRAFTS` | `--drafts DIR` | the drafts folder | `draft`, `send`, `delete`, `settle` |
 | `ENINE_MAIL_SENT` | `--sent FILE` | the sent log, one JSON line per send | listing drafts, `send --apply`, `settle`; a reply's threading |
+| `ENINE_MAIL_LOG` | `--log FILE` | the log: each error caught, crash and refusal, one line each | every verb; unset, the first line that would go there is a warning on stderr |
 
 `shared/env.json` sets them, and `ENINE_MAIL_IDENTITY` ([below](#the-owner-address-file)), so every
 agent session finds them, and `./install --agent NAME` puts the agent's name in place of `<agent>`:
@@ -469,8 +470,31 @@ agent session finds them, and `./install --agent NAME` puts the agent's name in 
       "ENINE_MAIL_IDENTITY": "~/.config/<agent>/identity.json",
       "ENINE_MAIL_SENDERS": "~/.config/<agent>/senders.toml",
       "ENINE_MAIL_DRAFTS": "~/.local/share/<agent>/drafts",
-      "ENINE_MAIL_SENT": "~/.local/share/<agent>/sent.jsonl"
+      "ENINE_MAIL_SENT": "~/.local/share/<agent>/sent.jsonl",
+      "ENINE_MAIL_LOG": "~/.local/state/qux-mail/log/qux-mail.log"
     }
+
+**One bad message never ends a run.** `search`, `resolve`, `pin` and `dmarc` read each message
+inside its own `try`, catching any exception: Python's email parser raises a different one for
+each kind of malformed header, so no list of types is safe. A message that raises is skipped,
+named in the output with its error, and logged; `resolve` and `pin` say when a message-id they
+could not find may be in one of them, and `dmarc` lists them under UNREADABLE. A value read
+another way (a header kept as written, a date left empty) is logged too, and the message is
+still read. A `pin` whose lock fails for one file still locks the rest, and exits 1.
+
+**The log** is wicket's format (wicket's README, "Logs"): the syslog file header, then logfmt.
+
+    2026-12-09T14:02:11+05:30 vulcan qux-mail[5120]: level=warning event=resolve.file outcome=unreadable file=/x/a.eml from=a@example.org to=b@example.net error=RecursionError at=mail_store.py:150
+
+`event=<verb>.<step>`; `outcome=unreadable` for an item skipped, `fallback` for a value read
+another way, `refused` (with `exit=` and the refusal) and `crashed` on `event=qux-mail.end`.
+A line names a message by `file=` and the bare addresses in its From and To, read from the raw
+bytes; `error=` is the exception's type and `at=` the file and line in qux-mail. No line holds
+mail content: no subject, body, header or date value, and no exception's message, which can
+quote one. The screen still shows the full error. The file is made `0600` in a `0700`
+directory, appended to, and never rotated. Only `mail.py` writes it: delphi loads
+`mail_eml.py` and logs nothing. wicket logs fetching and filing mail; this log covers reading
+it afterwards, and the outgoing verbs.
 
 ### The store
 

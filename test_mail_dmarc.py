@@ -16,7 +16,7 @@ from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 from unittest import mock
 
-from test_mail import MailCase, local_zone, stem
+from test_mail import DEEP, MailCase, local_zone, stem
 
 dmarc = sys.modules["mail_dmarc"]
 
@@ -530,6 +530,23 @@ class DmarcCommandLine(DmarcCase):
         code, out, _ = self.run_cli("dmarc")
         self.assertEqual(code, 1)
         self.assertLess(out.index("198.51.100.9"), out.index("BY DOMAIN"))
+
+    def test_a_message_that_raises_is_skipped_named_and_logged(self):
+        self.root.mkdir()
+        today = date.today()
+        self.put(message("Report Domain: example.org", attach=gzip.compress(report_xml(
+            rid="good", day=today, p="none", records=[("198.51.100.9", 1, "none", "fail", "fail", "x.example")]))),
+            name="good")
+        junk = message("Report Domain: example.org", attach=gzip.compress(report_xml(
+            rid="junk", day=today, records=[("192.0.2.1", 1, "none", "pass", "pass", D)])))
+        self.put(junk.replace(b"To: dmarc@", f"To: {DEEP} dmarc@".encode(), 1), name="junk-to")
+        self.put(junk.replace(b"From: ", f"From: {DEEP} ".encode(), 1), name="junk-from")
+        code, out, err = self.run_cli("dmarc")
+        self.assertEqual(code, 1, err)  # the good report's delivered threat
+        self.assertIn("198.51.100.9", out)
+        self.assertIn("UNREADABLE: skipped, so any report in them is missing above", out)
+        self.assertEqual(out.count("RecursionError: maximum recursion depth exceeded"), 2)
+        self.assertEqual(len(self.logged("dmarc.file")), 2)
 
     def test_refuses_without_a_store(self):
         with mock.patch.dict("os.environ", {"ENINE_MAIL_STORE": ""}):
