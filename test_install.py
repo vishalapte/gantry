@@ -1,7 +1,6 @@
 """Tests for ./install. Run: python3 -m unittest test_install
 
-Every run installs into a scratch HOME, with CLAUDE_CONFIG_DIR, CODEX_HOME and
-PI_CODING_AGENT_DIR inside it, so no real harness directory is touched.
+Every run installs into a scratch HOME, so no real harness directory is touched.
 """
 
 import json
@@ -23,15 +22,14 @@ class Install(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
-        self.claude = self.home / "claude"
-        self.codex = self.home / "codex"
-        self.pi = self.home / "pi"
+        self.claude = self.home / ".claude"
+        self.codex = self.home / ".codex"
+        self.pi = self.home / ".pi" / "agent"
         self.gantry = self.home / ".gantry"
         self.settings = self.claude / "settings.json"
 
     def run_install(self, *args, root=ROOT):
-        env = dict(os.environ, HOME=str(self.home), CLAUDE_CONFIG_DIR=str(self.claude),
-                   CODEX_HOME=str(self.codex), PI_CODING_AGENT_DIR=str(self.pi))
+        env = dict(os.environ, HOME=str(self.home))
         return subprocess.run([str(root / "install"), *args], env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, check=False)
 
@@ -116,18 +114,128 @@ class Install(unittest.TestCase):
         self.install("--dry-run")
         self.assertEqual(sorted(p.name for p in self.home.iterdir()), [])
 
+    def history(self, *args):
+        """git's output for `args` on the install history."""
+        return subprocess.run(["git", "-C", str(self.gantry / "current"), *args],
+                              capture_output=True, text=True, check=True).stdout
+
     def test_an_old_real_skill_dir_and_git_hooks_are_saved_then_linked(self):
         old_skill = self.claude / "skills" / "qux-mail"
         old_skill.mkdir(parents=True)
         (old_skill / "mail.py").write_text("old")
+        (old_skill / "__pycache__").mkdir()
+        (old_skill / "__pycache__" / "mail.cpython-314.pyc").write_text("old")
         (self.claude / "git-hooks").mkdir()
         (self.claude / "git-hooks" / "pre-push").write_text("old")
         self.install()
         self.assertTrue(old_skill.is_symlink())
         self.assertTrue((self.claude / "git-hooks").is_symlink())
-        saved = list((self.gantry / "backups").rglob("mail.py"))
-        self.assertEqual([p.read_text() for p in saved], ["old"])
-        self.assertEqual(len(list((self.gantry / "backups").rglob("pre-push"))), 1)
+        self.assertEqual(self.history("show", "HEAD~1:claude/skills/qux-mail/mail.py"), "old")
+        self.assertEqual(self.history("show", "HEAD~1:claude/git-hooks/pre-push"), "old")
+        self.assertNotIn("__pycache__", self.history("log", "--name-only", "--format="))
+
+    def test_an_edit_to_any_shipped_file_is_in_the_history(self):
+        keys = self.claude / "keybindings.json"
+        keys.parent.mkdir()
+        keys.write_text("mine")
+        self.install()
+        self.assertEqual(keys.read_bytes(), (ROOT / "claude" / "keybindings.json").read_bytes())
+        self.assertEqual(self.history("show", "HEAD~1:claude/keybindings.json"), "mine")
+        self.assertRegex(self.history("log", "-1", "--format=%s", "HEAD~1"),
+                         r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+        self.assertIn("-mine", self.history("show", "HEAD"))  # what this install changed
+        self.assertFalse((self.gantry / "backups").exists())
+        self.assertEqual((self.gantry / "current").stat().st_mode & 0o777, 0o700)
+
+    def test_a_run_that_changes_nothing_commits_nothing(self):
+        self.install()
+        self.assertEqual(self.history("rev-list", "--count", "HEAD"), "1\n")  # what it wrote
+        self.assertEqual(self.history("log", "-1", "--format=%an <%ae>|%cn <%ce>").strip(),
+                         "Vishal Apte <gantry@xcv.org>|Vishal Apte <gantry@xcv.org>")
+        self.install()
+        self.assertEqual(self.history("rev-list", "--count", "HEAD"), "1\n")
+
+    def test_the_install_commit_holds_what_listed_installs_changed(self):
+        script = self.home / "other-install"
+        self.gantry.mkdir()
+        (self.gantry / "installs").write_text(f"{script}\n")
+        for code in (0, 3):  # whatever the listed install exits
+            with self.subTest(code=code):
+                script.write_text(f'#!/bin/sh\necho "@OTHER-{code}.md" >> "{self.claude / "CLAUDE.md"}"\n'
+                                  f"exit {code}\n")
+                script.chmod(0o755)
+                self.assertEqual(self.run_install("--agent", "alice").returncode, code)
+                self.assertTrue(self.history("show", "HEAD:claude/CLAUDE.md").endswith(f"@OTHER-{code}.md\n"))
+                self.assertEqual(self.history("status", "--short"), "")
+
+    def test_the_message_names_the_checkout_only_when_it_is_committed(self):
+        copy = self.home / "src"
+        listed = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=ROOT,
+                                capture_output=True, text=True, check=True).stdout.split("\0")
+        for rel in filter(None, listed):
+            if (ROOT / rel).is_file():
+                (copy / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, copy / rel)
+        git = ["git", "-C", str(copy), "-c", "user.name=t", "-c", "user.email=t@example.org"]
+        for step in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "test: a copy of the checkout"]):
+            subprocess.run(git + step, capture_output=True, check=True)
+        sha = subprocess.run(git + ["rev-parse", "--short", "HEAD"], capture_output=True, text=True,
+                             check=True).stdout.strip()
+        when = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"
+        keys = self.claude / "keybindings.json"
+        for edit, expected in ((None, rf"{sha} \| {when}"), ("README.md", when)):
+            if edit:
+                (copy / edit).write_text("changed")
+            keys.parent.mkdir(exist_ok=True)
+            keys.write_text(f"mine {edit}")
+            result = self.run_install("--agent", "alice", root=copy)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertRegex(self.history("log", "-1", "--format=%s").strip(), rf"^{expected}$")
+
+    def test_no_history_means_nothing_is_written(self):
+        self.gantry.mkdir()
+        (self.gantry / "current").write_text("not a directory")
+        keys = self.claude / "keybindings.json"
+        keys.parent.mkdir()
+        keys.write_text("mine")
+        result = self.run_install("--agent", "alice")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("refused: could not save the files it replaces", result.stderr)
+        self.assertEqual(keys.read_text(), "mine")
+        self.assertEqual(sorted(p.name for p in self.claude.iterdir()), ["keybindings.json"])
+
+    def test_the_history_sees_nothing_in_home_but_its_copies(self):
+        for rel in ("Library/secret.txt", "Documents/x"):
+            (self.home / rel).parent.mkdir(parents=True)
+            (self.home / rel).write_text("not managed")
+        self.install()
+        keys = self.claude / "keybindings.json"
+        keys.write_text("mine")
+        self.install()
+        self.assertEqual(self.history("status", "--short", "--ignored", "--untracked-files=all"), "")
+        stored = self.history("log", "--name-only", "--format=")
+        self.assertIn("claude/keybindings.json", stored)
+        for name in ("Library", "Documents", "secret.txt"):
+            self.assertNotIn(name, stored)
+        self.assertEqual(sorted(p.name for p in (self.gantry / "current").iterdir()),
+                         [".git", "agents", "claude", "codex", "gantry", "pi"])
+
+    def test_a_dot_folder_is_stored_without_its_dot(self):
+        self.install()
+        stored = self.history("ls-files").splitlines()
+        self.assertIn("claude/settings.json", stored)
+        self.assertIn("gantry/env.json", stored)
+        self.assertTrue(any(name.startswith("agents/skills/") for name in stored))
+        self.assertEqual([name for name in stored if name.startswith(".")], [])
+
+    def test_a_link_is_stored_as_a_link(self):
+        self.install()
+        for rel, target in (("codex/AGENTS.md", self.gantry / "AGENTS.md"),
+                            ("claude/git-hooks", self.gantry / "git-hooks")):
+            with self.subTest(rel=rel):
+                self.assertTrue(self.history("ls-files", "-s", rel).startswith("120000 "))
+                self.assertEqual(self.history("show", f"HEAD:{rel}"), str(target))
+        self.assertNotIn("claude/git-hooks/", self.history("ls-files"))
 
     def test_codex_hooks_keep_every_other_handler(self):
         other = {"type": "command", "command": "racecar-hook.py"}

@@ -48,9 +48,9 @@ sizes.
 |---|---|---|
 | `shared/` (but `skills/`), `pi/` | `~/.gantry/` | every harness |
 | `shared/skills/<name>` | `~/.agents/skills/<name>` | Codex, Pi; Claude Code through a link |
-| `claude/` | `~/.claude/` (`$CLAUDE_CONFIG_DIR`) | Claude Code |
-| `codex/hooks.json`, a block in `config.toml`, an `AGENTS.md` link | `~/.codex/` (`$CODEX_HOME`) | Codex |
-| an `AGENTS.md` link, `extensions/gantry-guard.ts` link | `~/.pi/agent/` (`$PI_CODING_AGENT_DIR`) | Pi |
+| `claude/` | `~/.claude/` | Claude Code |
+| `codex/hooks.json`, a block in `config.toml`, an `AGENTS.md` link | `~/.codex/` | Codex |
+| an `AGENTS.md` link, `extensions/gantry-guard.ts` link | `~/.pi/agent/` | Pi |
 
 - **Claude Code.** `settings.json` is `claude/settings.json` plus every glob in
   `shared/permissions.json` as a `Bash(...)` rule plus `shared/env.json` as `env`.
@@ -80,9 +80,19 @@ yours: one path per line, `#` for a comment, `~` allowed. gantry never ships or 
     ~/dev/enineinc/racecar/install
     ~/dev/vishalapte/delphi/install
  `hooks.json` and `config.toml` are the
-exceptions: only gantry's handler and block change. Whatever is replaced and was not already
-what gantry ships (`settings.json`, `CLAUDE.md`, `hooks.json`, `config.toml`, an `AGENTS.md`, a
-real directory where a link now goes) is moved to `~/.gantry/backups/<timestamp>/` first.
+exceptions: only gantry's handler and block change.
+
+`./install` copies every path it manages into a local git repository, `~/.gantry/current`, which
+holds nothing else and is never pushed, and commits it: `~/.gantry/current/X` is a copy of
+`~/.X`, so the folders are `claude/`, `codex/`, `pi/`, `agents/` and `gantry/`.
+Before it writes, edits made since the last install are committed with the time alone,
+`YYYY-MM-DD HH:MM:SS`; if that commit cannot be made, nothing is written. After it writes and
+runs the installs listed in `~/.gantry/installs`, whatever they exit, the result is committed as
+`<sha> | YYYY-MM-DD HH:MM:SS` when the checkout being installed has nothing uncommitted, else
+the time alone; if that commit cannot be made, `./install` exits 1. Nothing is lost when a file
+is replaced: `git -C ~/.gantry/current log` lists the installs, `git -C ~/.gantry/current show`
+shows what the last one changed, and `git -C ~/.gantry/current show <commit>:<path>` brings back
+a version. When nothing changed since the last commit, there is no new one.
 Credentials, history, projects and memory are never touched, and file modes are kept, so
 `statusline-command.sh` stays executable.
 

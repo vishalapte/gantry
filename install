@@ -8,21 +8,30 @@ What goes where:
 - shared/ (minus skills/) and pi/ -> ~/.gantry: AGENTS.md, hooks/, git-hooks/,
   permissions.json, env.json (with the agent's name in place of <agent>), pi/gantry-guard.ts.
 - shared/skills/<name> -> ~/.agents/skills/<name>, which Codex and Pi read.
-- Claude Code ($CLAUDE_CONFIG_DIR, else ~/.claude): every file under claude/;
+- Claude Code (~/.claude): every file under claude/;
   settings.json is claude/settings.json plus permissions.json as Bash(...) rules plus env.json;
   skills/<name> and git-hooks are links into the two homes above.
-- Codex ($CODEX_HOME, else ~/.codex): AGENTS.md links to ~/.gantry/AGENTS.md; gantry's
+- Codex (~/.codex): AGENTS.md links to ~/.gantry/AGENTS.md; gantry's
   PreToolUse handler is merged into hooks.json beside any other; config.toml gets one marked
   block at the top (approval_policy, sandbox_mode, shell_environment_policy.set).
-- Pi ($PI_CODING_AGENT_DIR, else ~/.pi/agent): AGENTS.md and extensions/gantry-guard.ts link
+- Pi (~/.pi/agent): AGENTS.md and extensions/gantry-guard.ts link
   into ~/.gantry.
 
 Replace, not merge, for every file gantry ships: settings.json and CLAUDE.md are written whole,
 which removes what other repos' installs put there. So after its own work, install runs each
 path listed in ~/.gantry/installs (one per line, yours to write; gantry never ships or
 overwrites it), in order, stopping at the first that fails; --dry-run is passed through. hooks.json and config.toml are the exceptions: only gantry's own entry or block
-changes. Anything replaced that gantry did not write identically before is moved to
-~/.gantry/backups/<timestamp>/ first. Paths gantry does not ship are never touched.
+changes. Paths gantry does not ship are never touched.
+
+install copies every path it manages into its own local git repository, ~/.gantry/current,
+which holds nothing else, and commits it: ~/.gantry/current/X is a copy of ~/.X, so
+~/.claude/settings.json is claude/settings.json. Before it writes, edits made
+since the last install are committed with the time alone, "YYYY-MM-DD HH:MM:SS"; when that
+commit cannot be made, nothing is written. After it writes and the listed installs have run,
+whatever they exit, the result is committed as "<sha> | YYYY-MM-DD HH:MM:SS" when this checkout
+has nothing uncommitted, else the time alone; when that commit cannot be made, install exits 1.
+`git -C ~/.gantry/current show` then shows what this install, and the installs it ran, changed;
+an older version comes back with `git -C ~/.gantry/current show <commit>:<path>`.
 
 Installs what is in this checkout, uncommitted changes included, never a __pycache__.
 """
@@ -33,8 +42,8 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 import tomllib
+from datetime import datetime
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent
@@ -42,9 +51,10 @@ HOME = Path.home()
 GANTRY = HOME / ".gantry"
 AGENT_SKILLS = HOME / ".agents" / "skills"
 INSTALLS = GANTRY / "installs"
-CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
-CODEX = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
-PI = Path(os.environ.get("PI_CODING_AGENT_DIR") or HOME / ".pi" / "agent")
+HISTORY = GANTRY / "current"
+CLAUDE = HOME / ".claude"
+CODEX = HOME / ".codex"
+PI = HOME / ".pi" / "agent"
 
 GUARD_MARK = ".gantry/hooks/guard.py"
 BLOCK_BEGIN = "# >>> gantry: written by gantry's ./install; edits inside this block are replaced"
@@ -190,7 +200,7 @@ def read(path):
 
 
 def wanted(agent):
-    """Every target path and what it should hold, plus the paths backed up before replacing."""
+    """Every target path and what it should hold."""
     env = render_env(agent)
     want = {}
     for rel, entry in tree(SRC / "shared", skip=("skills",)).items():
@@ -217,10 +227,7 @@ def wanted(agent):
 
     want[PI / "AGENTS.md"] = ("link", str(GANTRY / "AGENTS.md"))
     want[PI / "extensions" / "gantry-guard.ts"] = ("link", str(GANTRY / "pi" / "gantry-guard.ts"))
-
-    backed_up = {CLAUDE / "settings.json", CLAUDE / "CLAUDE.md", CODEX / "hooks.json",
-                 CODEX / "config.toml", CODEX / "AGENTS.md", PI / "AGENTS.md"}
-    return want, backed_up
+    return want
 
 
 # --- Comparing and writing ---------------------------------------------------------------
@@ -233,24 +240,79 @@ def holds(path, entry):
     return path.read_bytes() == entry[1]
 
 
-def move_aside(path, backup):
-    """Move what is at `path` into the backup directory, keeping its path below HOME."""
+# --- The history: one commit per install ------------------------------------------------
+
+def git(*args, cwd=None):
+    """Run git with no GIT_* variable from the caller, so neither its repository, its hooks
+    nor its config reach the history; the completed process."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True,
+                          check=False)
+
+
+def stamp():
+    """The commit message: "<sha> | <time>" when this checkout has nothing uncommitted, else
+    the time alone."""
+    sha = git("rev-parse", "--short", "HEAD", cwd=SRC)
+    dirty = git("status", "--porcelain", "--untracked-files=no", cwd=SRC)
+    if sha.returncode or dirty.returncode or dirty.stdout.strip():
+        return now()
+    return f"{sha.stdout.strip()} | {now()}"
+
+
+def now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def save_history(paths, message):
+    """Copy every managed path as it is now into HISTORY, a git repository that holds nothing
+    else, and commit it with `message`: HISTORY/X is a copy of ~/.X. The message, or None when
+    nothing changed since the last commit. Raises Refused when it cannot."""
+    def run(*args, ok=(0,)):
+        done = git("-C", str(HISTORY), "-c", "core.hooksPath=/dev/null",
+                   "-c", "commit.gpgsign=false", "-c", "core.excludesFile=/dev/null",
+                   "-c", "user.name=Vishal Apte", "-c", "user.email=gantry@xcv.org",
+                   *args)
+        if done.returncode not in ok:
+            raise Refused(f"could not save the files it replaces in {HISTORY}: git {args[0]}: "
+                          f"{done.stderr.strip() or done.stdout.strip()}")
+        return done
+
     try:
-        rel = path.relative_to(HOME)
-    except ValueError:
-        rel = Path(*path.parts[1:])
-    target = backup / rel
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(path), str(target))
-    return target
+        HISTORY.mkdir(mode=0o700, parents=True, exist_ok=True)
+        run("init", "-q")  # safe on a repository that exists
+        for old in HISTORY.iterdir():
+            if old.name == ".git":
+                continue
+            if old.is_dir() and not old.is_symlink():
+                shutil.rmtree(old)
+            else:
+                old.unlink()
+        for path in paths:
+            copy = HISTORY / str(path.relative_to(HOME)).removeprefix(".")
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_symlink():
+                copy.symlink_to(os.readlink(path))
+            elif path.is_dir():
+                shutil.copytree(path, copy, symlinks=True,
+                                ignore=shutil.ignore_patterns("__pycache__"))
+            elif path.exists():
+                shutil.copy2(path, copy)
+        run("add", "-A")
+        if not run("diff", "--cached", "--quiet", ok=(0, 1)).returncode:
+            return None
+        run("commit", "-q", "--no-verify", "-m", message)
+    except OSError as exc:
+        raise Refused(f"could not save the files it replaces in {HISTORY}: {exc}") from exc
+    return message
 
 
-def write(path, entry, backup, backed_up):
-    if path.is_symlink() or path.exists():
-        if path in backed_up or path.is_dir() and not path.is_symlink():
-            print(f"install: saved {path} in {move_aside(path, backup)}")
-        else:
-            path.unlink()
+def write(path, entry):
+    """Put `entry` at `path`; what was there is already in the history."""
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    elif path.is_symlink() or path.exists():
+        path.unlink()
     path.parent.mkdir(parents=True, exist_ok=True)
     if entry[0] == "link":
         path.symlink_to(entry[1])
@@ -292,7 +354,7 @@ def run_installs(dry_run):
 def main(argv):
     agent, dry_run = parse_args(argv)
     try:
-        want, backed_up = wanted(agent)
+        want = wanted(agent)
     except Refused as exc:
         print(f"install: refused: {exc}", file=sys.stderr)
         return 1
@@ -301,10 +363,18 @@ def main(argv):
         print("install: Claude Code, Codex and Pi already match this checkout")
     for path in changed:
         print(f"install: {'would replace' if dry_run else 'replacing'} {path}")
+    if not dry_run:
+        try:
+            message = save_history(list(want), now())
+        except Refused as exc:
+            print(f"install: refused: {exc}; nothing was written", file=sys.stderr)
+            return 1
+        if message:
+            print(f"install: the edits since the last install are committed to {HISTORY} as "
+                  f"\"{message}\"")
     if changed and not dry_run:
-        backup = GANTRY / "backups" / time.strftime("pre-install-%Y%m%d-%H%M%S")
         for path in changed:
-            write(path, want[path], backup, backed_up)
+            write(path, want[path])
         if (CODEX / "hooks.json") in changed:
             print("install: Codex runs a new or changed hook only after you trust it: open "
                   "codex and run /hooks once")
@@ -313,7 +383,17 @@ def main(argv):
                   "refused anyway; the org check in shared/git-hooks/pre-push reads this file "
                   "once that block is lifted. Copy orgs.example.json there and list your owners",
                   file=sys.stderr)
-    return run_installs(dry_run)
+    code = run_installs(dry_run)
+    if not dry_run:
+        try:
+            message = save_history(list(want), stamp())
+        except Refused as exc:
+            print(f"install: {exc}; its files are already written", file=sys.stderr)
+            return 1
+        if message:
+            print(f"install: the install is committed to {HISTORY} as \"{message}\"; "
+                  f"git -C {HISTORY} show shows what it changed")
+    return code
 
 
 if __name__ == "__main__":
