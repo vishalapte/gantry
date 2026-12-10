@@ -96,7 +96,36 @@ class Install(unittest.TestCase):
         changed = sorted(line.split()[-1] for line in result.stdout.splitlines()
                          if "would replace" in line)
         self.assertEqual(changed, sorted(str(p) for p in (
-            self.settings, self.gantry / "env.json", self.codex / "config.toml")))
+            self.settings, self.gantry / "env.json", self.codex / "config.toml",
+            self.gantry / "claude" / "settings.json")))
+
+    def add_others(self):
+        """Add to settings.json and CLAUDE.md as another repo's install would; their bytes."""
+        settings = json.loads(self.settings.read_text())
+        settings["env"]["OTHER"] = "1"
+        settings["permissions"]["allow"].append("Bash(other:*)")
+        self.settings.write_text(json.dumps(settings))
+        with (self.claude / "CLAUDE.md").open("a") as md:
+            md.write("@OTHER.md\n")
+        return self.settings.read_bytes(), (self.claude / "CLAUDE.md").read_bytes()
+
+    def test_what_other_installs_add_stays_while_gantrys_part_is_unchanged(self):
+        self.install()
+        added = self.add_others()
+        self.assertIn("already match", self.install().stdout)
+        self.assertEqual((self.settings.read_bytes(), (self.claude / "CLAUDE.md").read_bytes()),
+                         added)
+
+    def test_a_changed_part_is_written_whole(self):
+        self.install()
+        self.add_others()
+        for name in ("settings.json", "CLAUDE.md"):
+            (self.gantry / "claude" / name).write_text("older")
+        self.install()
+        self.assertEqual(self.settings.read_bytes(), (self.gantry / "claude" / "settings.json")
+                         .read_bytes())
+        self.assertEqual((self.claude / "CLAUDE.md").read_bytes(),
+                         (ROOT / "claude" / "CLAUDE.md").read_bytes())
 
     def test_no_name_without_a_terminal_is_refused(self):
         result = self.run_install()

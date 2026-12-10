@@ -71,8 +71,10 @@ sizes.
 
 ### What an install replaces
 
-Every file gantry ships is replaced whole, `settings.json` and `CLAUDE.md` included, which
-removes what other repos' installs, such as racecar's or delphi's, wrote there. So after its own
+Every file gantry ships is replaced whole. `settings.json` and `CLAUDE.md` are replaced only when
+gantry's part changed since the last install (its record is in `~/.gantry/claude/`), which
+removes what other repos' installs, such as racecar's or delphi's, wrote there; otherwise they
+are left alone. So after its own
 work, `./install` runs each install listed in `~/.gantry/installs`, in order, from that install's
 own directory, and stops at the first that fails; `--dry-run` is passed through. The file is
 yours: one path per line, `#` for a comment, `~` allowed. gantry never ships or overwrites it.

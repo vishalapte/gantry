@@ -17,8 +17,9 @@ What goes where:
 - Pi (~/.pi/agent): AGENTS.md and extensions/gantry-guard.ts link
   into ~/.gantry.
 
-Replace, not merge, for every file gantry ships: settings.json and CLAUDE.md are written whole,
-which removes what other repos' installs put there. So after its own work, install runs each
+Replace, not merge, for every file gantry ships: settings.json and CLAUDE.md are written whole
+when gantry's part changed since the last install (its record is in ~/.gantry/claude/), which
+removes what other repos' installs put there, and are left alone otherwise. So after its own work, install runs each
 path listed in ~/.gantry/installs (one per line, yours to write; gantry never ships or
 overwrites it), in order, stopping at the first that fails; --dry-run is passed through. hooks.json and config.toml are the exceptions: only gantry's own entry or block
 changes. Paths gantry does not ship are never touched.
@@ -217,6 +218,11 @@ def wanted(agent):
     for rel, entry in tree(SRC / "claude").items():
         want[CLAUDE / rel] = entry
     want[CLAUDE / "settings.json"] = text(render_settings(env))
+    for name in ("settings.json", "CLAUDE.md"):  # left alone while gantry's part is unchanged
+        record, live = GANTRY / "claude" / name, CLAUDE / name
+        ours = want[record] = want[live]
+        if holds(record, ours) and live.is_file() and not live.is_symlink():
+            want[live] = ("file", live.read_bytes(), ours[2])
     want[CLAUDE / "git-hooks"] = ("link", str(GANTRY / "git-hooks"))
 
     want[CODEX / "AGENTS.md"] = ("link", str(GANTRY / "AGENTS.md"))
