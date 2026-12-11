@@ -1,7 +1,6 @@
 {
   "permissions": {
     "allow": [
-      "Edit(~/.claude/benchmarks/**)",
       "Read",
       "Glob",
       "Grep"

@@ -1,9 +1,9 @@
 ---
-description: Review code for bugs, flaws, and quality issues. Runs benchmarks and reports findings. Read-only — does not modify any files.
+description: Review code for bugs, flaws, and quality issues. Runs benchmarks and reports findings. Edits no code; saves results to `.claude/benchmarks/<hash>.json`.
 allowed-tools: Read, Glob, Grep, Bash, Agent
 ---
 
-IMPORTANT: This command is READ-ONLY. Do NOT edit, write, or modify any files. Do NOT ask for permission to make changes. Only report findings.
+IMPORTANT: Do NOT edit or write any file except `.claude/benchmarks/<hash>.json`. Do NOT ask for permission to make changes. Only report findings.
 
 ## Phase 1: Benchmarks
 
