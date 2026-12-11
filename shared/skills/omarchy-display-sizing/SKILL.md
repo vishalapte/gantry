@@ -46,18 +46,19 @@ Example: at scale 1.25, "Ghostty 23.3px" is `--terminal 14`, and "tabs 16px" is 
 
 1. Run `--check` first and read every row.
 2. IF every row is `ok`, THEN report that the machine conforms and stop.
-3. IF a row is `DRIFT`, THEN tell the owner which settings will change, then run without `--check`.
-4. IF the exit code is 2, THEN report the refusal message; do not work around it.
-5. IF the owner asks for a size, THEN convert it as above and pass the flag; never edit the files.
-6. After an apply, paste the final table and the exit code.
-7. IF the UI font changed, THEN tell the owner to restart Chrome (`chrome://restart`).
+3. IF the `bar height (live)` row reads `not mapped`, THEN tell the owner the bar is not on screen, and stop.
+4. IF a row is `DRIFT`, THEN tell the owner which settings will change, then run without `--check`.
+5. IF the exit code is 2, THEN report the refusal message; do not work around it.
+6. IF the owner asks for a size, THEN convert it as above and pass the flag; never edit the files.
+7. After an apply, paste the final table and the exit code.
+8. IF the UI font changed, THEN tell the owner to restart Chrome (`chrome://restart`).
 
 **Why:** each setting has one control. Changing one element per complaint without the
 conversion is how the sizes drift out of proportion with each other.
 
 Rows: `ok` matches, `DRIFT` does not, `skip` cannot be checked (a vertical bar, no Ghostty
-config). Exit 0 conforms or was applied and verified, 1 something drifts or failed to
-verify, 2 could not decide.
+config), `not mapped` (DRIFT) the bar is not on screen. Exit 0 conforms or was applied and
+verified, 1 something drifts or failed to verify, 2 could not decide.
 
 ## Facts the script rests on
 

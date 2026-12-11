@@ -8,11 +8,14 @@ the scale Omarchy chose and the bar height Hyprland reported.
 The survey and apply tests use a fake desktop and never touch the machine running them.
 """
 
+import contextlib
 import importlib.util
+import io
 import tempfile
 import unittest
 from argparse import Namespace
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = (Path(__file__).resolve().parent / "shared" / "skills"
           / "omarchy-display-sizing" / "display_sizing.py")
@@ -289,6 +292,25 @@ class SurveyAndApply(unittest.TestCase):
     def test_two_monitors_are_refused(self):
         with self.assertRaises(ds.Refusal):
             ds.survey(FakeDesktop(self.home, monitors=2), ARGS)
+
+    def test_a_bar_gone_after_an_apply_is_named_and_fails(self):
+        # The shell restarts on the shell.toml write and the bar does not come back.
+        class BarGone(FakeDesktop):
+            def bar_layer(self):
+                return None if self.shell_toml.read_text() != before else super().bar_layer()
+
+        desk = BarGone(self.home, shell="14")
+        before = desk.shell_toml.read_text()
+        out = io.StringIO()
+        with mock.patch.object(ds, "Desktop", lambda env, home: desk), \
+                mock.patch.object(ds, "session_env", lambda env, uid: env), \
+                mock.patch.object(ds.time, "sleep"), contextlib.redirect_stdout(out):
+            code = ds.main([])
+        bar = [line for line in out.getvalue().splitlines() if "bar height (live)" in line]
+        self.assertEqual(len(bar), 1, out.getvalue())
+        self.assertTrue(bar[0].startswith("DRIFT"), bar[0])
+        self.assertIn("not mapped", bar[0])
+        self.assertEqual(code, 1)
 
 
 if __name__ == "__main__":

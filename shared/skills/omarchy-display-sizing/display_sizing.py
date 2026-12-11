@@ -282,7 +282,7 @@ def survey(desk, args):
     layer = desk.bar_layer()
     want_bar = bar_height(args.bar, args.shell)
     if layer is None:
-        rows.append(("bar height (live)", None, want_bar, False))
+        rows.append(("bar height (live)", "not mapped", want_bar, False))
     elif layer[0] < layer[1]:
         rows.append(("bar height (live)", "vertical bar", want_bar, None))
     else:
