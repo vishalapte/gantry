@@ -13,9 +13,9 @@ ID/K names one edit, and only the newest one can be sent, so what goes is what w
 do, so a crash or a retry cannot send the draft twice. On success it appends one line to the
 sent log and removes the folder; on an SES refusal it removes `sending`.
 
-Every per-domain value (SES profile, region, Bcc, Reply-To, name, deprecated) comes from the
-sender config. Two flags change one: `bcc` adds addresses to the config's Bcc, and `reply_to`
-replaces its Reply-To; no flag overrides the rest. The Bcc goes only in the SES
+Every per-domain value (SES profile, region, Bcc, Reply-To, List-Unsubscribe, name, deprecated)
+comes from the sender config. Two flags change one: `bcc` adds addresses to the config's Bcc, and
+`reply_to` replaces its Reply-To; no flag overrides the rest. The Bcc goes only in the SES
 destinations, never in a header. No Message-ID is set: SES assigns
 <ses_id@email.amazonses.com>, which the harvested Bcc copy also carries, so the mail store
 files that one copy under the key the sent log records. Nothing here writes to the mail store.
@@ -40,12 +40,13 @@ from datetime import datetime
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
+from urllib.parse import quote
 
 import mail_store
 from mail_store import Refusal
 
 # The sender config is TOML: [defaults] and [domains."<domain>"] with profile, region, bcc,
-# reply_to, name ({domain} is substituted), deprecated.
+# reply_to, list_unsubscribe, name ({domain} is substituted), deprecated.
 
 # The default policy RFC 2047-encodes and folds a long Message-ID in In-Reply-To and
 # References, which breaks threading. SMTP line endings, folded only past RFC 5322's 998.
@@ -71,6 +72,7 @@ class Sender:
     region: str
     bcc: str | None
     reply_to: str | None
+    list_unsubscribe: str | None
     name: str | None
 
 
@@ -109,10 +111,16 @@ def sender_settings(from_header, senders):
     for key in ("bcc", "reply_to"):
         if setting(key) is not None:
             _checked_addresses(f"sender config {senders}: {key}", [setting(key)])
+    unsubscribe = setting("list_unsubscribe")
+    if unsubscribe is not None:
+        where = f"sender config {senders}: list_unsubscribe"
+        if _checked_addresses(where, [unsubscribe]) != [unsubscribe]:
+            raise Refusal(f"{where} {unsubscribe!r}: not one plain address")
     name = setting("name")
     if name is not None and _line_break(name):
         raise Refusal(f"sender config {senders}: name {name!r}: holds a line break")
-    return Sender(address, domain, str(profile), region, setting("bcc"), setting("reply_to"), name)
+    return Sender(address, domain, str(profile), region, setting("bcc"), setting("reply_to"),
+                  unsubscribe, name)
 
 
 def _bracketed(message_id):
@@ -182,6 +190,12 @@ def _checked_addresses(where, values):
                 raise Refusal(f"{where} {value!r}: not an address")
         found += parsed
     return found
+
+
+def _unsubscribe_uri(address):
+    """The mailto URI (RFC 6068) asking `address` to unsubscribe, its special characters encoded."""
+    local, _, domain = address.rpartition("@")
+    return f"mailto:{quote(local, safe='')}@{quote(domain, safe='')}?subject=unsubscribe"
 
 
 def _make_private_dir(path):
@@ -397,6 +411,8 @@ def build(*, senders, drafts, sent=None, store=None,  # pylint: disable=too-many
     replies = reply_to or ([config.reply_to] if config.reply_to else [])
     if replies:
         message["Reply-To"] = ", ".join(replies)
+    if config.list_unsubscribe:
+        message["List-Unsubscribe"] = f"<{_unsubscribe_uri(config.list_unsubscribe)}>"
     _header(message, "Subject", subject)
     message["Date"] = email.utils.formatdate(localtime=True)
     if in_reply_to:

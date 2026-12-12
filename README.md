@@ -291,6 +291,7 @@ it to file a message.
     [domains."example.com"]
     profile = "ses-example"        # the AWS profile that sends; no default
     reply_to = "alice@{domain}"
+    list_unsubscribe = "alice@{domain}"  # optional: adds a List-Unsubscribe header to each draft
 
 More in `mail.py --help` and `qux-mail/SKILL.md`: search syntax, draft folders and `settle`,
 DMARC rules (`mail_dmarc.py`), the log format (`mail_log.py`), and `mail_eml.py`, a library for

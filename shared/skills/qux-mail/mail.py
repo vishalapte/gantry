@@ -102,9 +102,9 @@ that needs one that is not given refuses and names both.
   --store DIR       ENINE_MAIL_STORE     the mail store: <account>/messages/YYYY/MM/... and wicket's
                                          <account>/manifest/
   --senders FILE    ENINE_MAIL_SENDERS   the sender config (TOML): per domain the SES profile,
-                                         region, Bcc, Reply-To, name; --bcc adds to its Bcc,
-                                         --reply-to replaces its Reply-To, no flag overrides
-                                         the rest
+                                         region, Bcc, Reply-To, List-Unsubscribe, name; --bcc
+                                         adds to its Bcc, --reply-to replaces its Reply-To, no
+                                         flag overrides the rest
   --drafts DIR      ENINE_MAIL_DRAFTS    the drafts folder: <ID>/<EDIT>.eml and .json
   --sent FILE       ENINE_MAIL_SENT      the sent log, one JSON line per message sent
   --log FILE        ENINE_MAIL_LOG       the log: each error caught, crash and refusal, one

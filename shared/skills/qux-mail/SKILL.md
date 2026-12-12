@@ -158,6 +158,8 @@ folder made for an address it lists as an alias makes it refuse the whole alias 
 **Why:** the draft is the exact bytes SES will get, so the owner reviews what will go, not a
 summary. The SES profile, region and sender name come only from the sender config, and no flag
 overrides them. `--bcc` adds a Bcc to the config's, and `--reply-to` replaces its Reply-To.
+`list_unsubscribe` in the sender config, one plain address, gives every draft from that domain the
+header `List-Unsubscribe: <mailto:ADDRESS?subject=unsubscribe>`; without it there is no such header.
 
 ## Send
 

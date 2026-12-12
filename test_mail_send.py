@@ -218,6 +218,67 @@ class Build(SendCase):
         self.assertEqual(head_lines(d)["Subject"], subject)
 
 
+class ListUnsubscribe(SendCase):
+    """`list_unsubscribe` in the sender config puts a List-Unsubscribe header on every draft."""
+
+    def set_key(self, table, value):
+        """Add `list_unsubscribe` to one table of the sender config, as a TOML literal string."""
+        text = SENDERS.replace(f"[{table}]\n", f"[{table}]\nlist_unsubscribe = '''{value}'''\n")
+        self.assertNotEqual(text, SENDERS)
+        self.senders.write_text(text, encoding="utf-8")
+
+    def raw_lines(self, **overrides):
+        """The List-Unsubscribe lines of a new draft, from the bytes SES gets."""
+        head = self.path(self.build(**overrides), ".eml").read_bytes().split(b"\r\n\r\n", 1)[0]
+        return [line for line in head.split(b"\r\n") if b"unsubscribe" in line.lower()]
+
+    def test_the_domains_own_value_gives_the_exact_header_line(self):
+        self.set_key('domains."example.org"', "alice@example.org")
+        self.assertEqual(self.raw_lines(),
+                         [b"List-Unsubscribe: <mailto:alice@example.org?subject=unsubscribe>"])
+        self.assertEqual(self.raw_lines(sender="desk@east2.example"), [])
+
+    def test_it_falls_back_to_defaults_with_the_domain_filled_in(self):
+        self.set_key("defaults", "alice@{domain}")
+        self.assertEqual(self.raw_lines(sender="desk@east2.example"),
+                         [b"List-Unsubscribe: <mailto:alice@east2.example?subject=unsubscribe>"])
+
+    def test_it_adds_one_line_and_unset_leaves_the_bytes_as_they_were(self):
+        with mock.patch.object(send_module.email.utils, "formatdate", lambda **_: "Sat, 12 Dec 2026 10:00:00 +0000"):
+            unset = self.path(self.build(), ".eml").read_bytes()
+            self.set_key("defaults", "alice@{domain}")
+            with_key = self.path(self.build(), ".eml").read_bytes()
+        self.assertEqual(unset, (
+            b"From: Mail Desk <desk@example.org>\r\nTo: Bob Baker <bob@example.net>\r\n"
+            b"Reply-To: owner@example.org\r\nSubject: A subject\r\n"
+            b"Date: Sat, 12 Dec 2026 10:00:00 +0000\r\nContent-Type: text/plain; charset=\"utf-8\"\r\n"
+            b"Content-Transfer-Encoding: 7bit\r\nMIME-Version: 1.0\r\n\r\nHello.\r\n"))
+        line = b"List-Unsubscribe: <mailto:alice@example.org?subject=unsubscribe>\r\n"
+        self.assertEqual(with_key.count(line), 1)
+        self.assertEqual(with_key.replace(line, b""), unset)
+
+    def test_special_characters_are_encoded_and_a_long_address_is_not_folded(self):
+        long = "a" * 60 + "@" + "b" * 60 + ".example.org"
+        for address, encoded in (("a?b&c%d+e@example.org", b"a%3Fb%26c%25d%2Be@example.org"),
+                                 ('"a@b c"@example.org', b"%22a%40b%20c%22@example.org"),
+                                 ("\u00e9@example.org", b"%C3%A9@example.org"), (long, long.encode())):
+            self.set_key("defaults", address)
+            self.assertEqual(self.raw_lines(),
+                             [b"List-Unsubscribe: <mailto:" + encoded + b"?subject=unsubscribe>"])
+
+    def test_anything_but_one_plain_address_is_refused(self):
+        for value, why in (("nobody", "not an address"), ("", "not an address"),
+                           ("alice@example.org\nBcc: eve@example.net", "holds a line break"),
+                           ("alice@example.org, bob@example.org", "not one plain address"),
+                           ("Alice <alice@example.org>", "not one plain address"),
+                           ("mailto:alice@example.org", "not one plain address")):
+            self.set_key("defaults", value)
+            code, out, err = self.run_cli("draft", *self.message_argv())
+            self.assertEqual((code, out), (2, ""), value)
+            self.assertEqual(err, f"refused: sender config {self.senders}: list_unsubscribe {value!r}: {why}\n")
+        self.assertFalse(self.drafts.exists())
+
+
 class AddressSources(SendCase):
     """Every sender and recipient address that reaches a draft or a send is checked, whatever
     its source, and a bad one is refused with exit 2 and one line naming where it came from."""
