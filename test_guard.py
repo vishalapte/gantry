@@ -261,6 +261,17 @@ class Guard(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(classify(command, **rules)[0], decision)
 
+    def test_git_dir_is_read_as_git_in_text_it_cannot_read(self):
+        # No rule names `git -C`: the matcher reads `git -C <dir>` as `git` on words and on the
+        # text of a command or wrapper it cannot read, quoted dirs and repeats included.
+        self.assert_denied("ssh h git -C d push", "ssh h git -C '/a b' push",
+                           'git -C "$d" -C b commit -n -m x', 'ssh h "gh pr" merge 1')
+        self.assertEqual(pi('git -C "$d" reset --hard'), "ask")
+        self.assertIsNone(codex('git -C "$d" reset --hard'))
+        # A read-only log that searches for the word is not a push.
+        self.assertNotEqual(pi("timeout 5 git -C d log --grep push -3"), "deny")
+        self.assertIsNone(codex("timeout 5 git -C d log --grep push -3"))
+
     def test_codex_list_commands_are_read(self):
         out = run("--codex", {"tool_input": {"command": ["bash", "-lc", "git push --force"]}})
         self.assertIn('"deny"', out.stdout)

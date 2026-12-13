@@ -29,7 +29,8 @@ them; do not restate them here. What those files cannot hold is the intent:
 
 Each harness enforces the same lists its own way:
 
-- **Claude Code:** its own permission rules, rendered from both files.
+- **Claude Code:** its own permission rules, rendered from both files, plus a PreToolUse hook
+  that applies the same matcher as Pi's on top: its deny and ask always hold.
 - **Codex:** the workspace-write sandbox keeps `.git` read-only and the network off, so every
   git change (a commit included) and every network call asks for approval; a PreToolUse hook
   blocks what `deny` names. Approve each action once. Its "don't ask again" writes a standing allow rule to

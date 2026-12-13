@@ -68,7 +68,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/compound-command-allow.py"
+            "command": "$HOME/.claude/hooks/compound-command-allow.py",
+            "onFailure": "block"
           }
         ]
       }

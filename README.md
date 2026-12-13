@@ -126,11 +126,13 @@ decides), Pi asks, Codex's sandbox decides.
 **One surprise:** any command whose text holds ` git push`, such as a grep for it or a commit
 message that names it, is refused.
 
-The matcher reads through wrappers (`timeout`, `env`, `sudo`, `sh -c` and the rest), and a
-command it cannot read (`$(...)`, a redirect to a file) asks, or is refused if a deny glob
-appears in its text. Details: `shared/hooks/permissions.py`; expected answers: `test_guard.py`.
+The matcher reads through wrappers (`timeout`, `env`, `sudo`, `sh -c` and the rest) and reads
+`git -C <dir>` as `git`. A command it cannot read (`$(...)`, a redirect to a file) is refused if
+a deny glob appears in its text, asks if an ask glob does, and otherwise gets the agent's
+default. Details: `shared/hooks/permissions.py`; expected answers: `test_guard.py`.
 
-Claude Code applies the rules as its own permission rules. Codex adds its sandbox, so every git
+Claude Code applies the rules as its own permission rules, and a hook adds the matcher's verdict
+on top (see [Compound commands](#compound-commands)). Codex adds its sandbox, so every git
 change and every network call asks, plus a hook that refuses what `deny` names. Pi asks through
 the gantry-guard extension, and refuses when it cannot ask (`pi -p`). Details:
 `shared/AGENTS.md` and `pi/gantry-guard.ts`.
@@ -159,10 +161,13 @@ with shift+tab.
 
 #### Compound commands
 
-Claude Code asks before `a && b` or `a | b` even when each part is allowed.
-`claude/hooks/compound-command-allow.py` approves one when every part matches an allow rule and
-none an ask or deny rule; otherwise Claude Code decides as usual. It never approves a part it
-cannot see, such as `$(...)`. `test_compound_allow.py` lists what it must and must not approve.
+Claude Code asks before `a && b` or `a | b` even when each part is allowed, and its own globs
+miss a rule behind a wrapper such as `env` or `bash -c`.
+`claude/hooks/compound-command-allow.py` gives every Bash call the matcher's verdict: it
+refuses, asks or approves as Pi would, and says nothing when no rule decides, so Claude Code
+decides as usual. Claude Code's own deny and ask rules still apply. It never approves a part it
+cannot see, such as `$(...)`. If the hook fails, Claude Code blocks the call.
+`test_compound_allow.py` lists what it must and must not approve.
 
 ## Skills
 

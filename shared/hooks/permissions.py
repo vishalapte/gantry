@@ -171,7 +171,12 @@ GIT_OPTIONS = {"-p", "-P", "--paginate", "--no-pager", "--bare", "--no-replace-o
 GIT_OPTIONS_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
                      "--exec-path", "--config-env", "--attr-source", "--list-cmds"}
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=")
+# One or more `-C <dir>` after `git` in raw text, the dir bare or quoted (anywhere).
+GIT_DIR = re.compile(r"""\bgit(?:\s+-C\s+(?:'[^']*'|"[^"]*"|\S+))+\s+""")
 MAX_DEPTH = 4
+# The verdict for a part no rule decides: ranked below ask and above allow. classify() hands
+# its caller's `default` back in its place.
+UNDECIDED = "undecided"
 
 
 def after_options(spec, args):
@@ -294,34 +299,42 @@ def unwrap(words):
 
 
 def anywhere(text, globs):
-    """The first glob found anywhere in `text`, or None."""
-    return next((g for g in globs if fnmatchcase(text + " ", "*" + g + "*")), None)
+    """The first glob found anywhere in `text`, or in `text` with each `git -C <dir>` read as
+    `git` (without_git_dir on raw text), or None."""
+    texts = (text, GIT_DIR.sub("git ", text))
+    return next((g for g in globs for t in texts if fnmatchcase(t + " ", "*" + g + "*")), None)
 
 
 def judge(words, allow, ask, deny, depth):
-    """("deny" | "ask" | "allow", reason) for one part, read through its wrappers (unwrap)."""
+    """("deny" | "ask" | "allow" | UNDECIDED, reason) for one part, read through its wrappers
+    (unwrap)."""
     part = " ".join(words)
     skipped = skipping(words, depth)
     if skipped is not None:
         return "deny", skipped
     layers, script, sure = unwrap(words)
     texts = [" ".join(w) for w, _ in layers]
-    inner = classify(script, allow, ask, deny, depth + 1) if script is not None else None
+    inner = (classify(script, allow, ask, deny, depth + 1, UNDECIDED) if script is not None
+             else None)
     for key, globs in (("deny", deny), ("ask", ask)):
         for text in texts:
             hit = next((g for g in globs if matches(text, [g])), None)
             if hit is not None:
                 return key, f"`{text}` matches {key} `{hit}*`"
-        hit = anywhere(part, globs) if key == "deny" and not sure else None
+        # A part it cannot read is searched as text: its words joined as they are, and joined
+        # with their quotes put back, so `ssh h git -C '/a b' push` still holds `git push`.
+        hit = None if sure else anywhere(part, globs) or anywhere(shlex.join(words), globs)
         if hit is not None:
-            return "deny", f"`{part}` runs a command it cannot read and holds deny `{hit}*`"
+            return key, f"`{part}` runs a command it cannot read and holds {key} `{hit}*`"
         if inner is not None and inner[0] == key:
             return key, f"`{part}` runs `{script}`: {inner[1]}"
     if not sure:
-        return "ask", f"cannot tell what `{part}` runs"
+        return UNDECIDED, f"cannot tell what `{part}` runs"
+    if inner is not None and inner[0] == UNDECIDED:
+        return UNDECIDED, f"`{part}` runs `{script}`: {inner[1]}"
     if all(matches(text, allow) for text, (_, vouches) in zip(texts, layers) if vouches):
         return "allow", "every part matches an allow rule"
-    return "ask", "no allow rule matches every part"
+    return UNDECIDED, "no allow rule matches every part"
 
 
 # git commit's options that take a value, from `git commit -h` (git 2.50.1). A short one takes
@@ -393,8 +406,9 @@ def load(path):
     return {key: [normalize(g) for g in data.get(key, [])] for key in ("allow", "ask", "deny")}
 
 
-def classify(command, allow, ask, deny, depth=0):
-    """("deny" | "ask" | "allow", reason) for `command`. Deny wins over ask, ask over allow.
+def classify(command, allow, ask, deny, depth=0, default="ask"):
+    """("deny" | "ask" | "allow" | default, reason) for `command`. Deny wins over ask, ask over
+    a part no rule decides, and that over allow.
 
     Each part is read through the wrappers, assignments and reserved words in front of it
     (unwrap): a rule matching any reading applies, and the part is allowed only when every
@@ -403,19 +417,23 @@ def classify(command, allow, ask, deny, depth=0):
 
     A command whose parts cannot all be seen (a `$(...)`, a `$` or brace expansion, a
     subshell, a file redirect, a heredoc, an unclosed quote), or a part whose wrapper cannot
-    be read, is denied when a deny glob appears anywhere in its text, and asks otherwise. A
-    part that skips the commit hooks on any reading (skipping) is denied. A command with no
-    allow rule for every part asks.
+    be read, is denied when a deny glob appears anywhere in its text, asks when an ask glob
+    does, and is left undecided otherwise. A part that skips the commit hooks on any reading
+    (skipping) is denied. A command with no allow rule for every part is undecided.
+
+    Undecided returns `default`: "ask" for guard.py, which asks for what no rule decides, and
+    None for Claude Code's hook, which leaves it to Claude Code.
     """
     found = commands(command) if depth <= MAX_DEPTH else None
     if not found:
-        hit = anywhere(command, deny)
-        if hit is not None:
-            return "deny", f"matches deny `{hit}*`"
-        return "ask", "not every command it runs can be read"
+        for key, globs in (("deny", deny), ("ask", ask)):
+            hit = anywhere(command, globs)
+            if hit is not None:
+                return key, f"matches {key} `{hit}*`"
+        return default, "not every command it runs can be read"
     verdicts = [judge(words, allow, ask, deny, depth) for words in found]
-    for key in ("deny", "ask"):
+    for key in ("deny", "ask", UNDECIDED):
         hit = next((v for v in verdicts if v[0] == key), None)
         if hit is not None:
-            return hit
+            return (default, hit[1]) if key == UNDECIDED else hit
     return "allow", "every part matches an allow rule"
