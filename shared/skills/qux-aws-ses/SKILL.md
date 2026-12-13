@@ -104,6 +104,9 @@ Porkbun rows, one per record (DKIM is one row for its three CNAMEs):
 | yes | matches | `CONFIRM` |
 | yes | differs | `PROMPT`: both shown; its update commands print |
 
+The DKIM CNAME target is `<t>.<SigningHostedZone>` when SES's answer under `--profile` carries
+one, else `<t>.dkim.amazonses.com`.
+
 With no DKIM tokens provided, the DKIM row is `CONFIRM` when the zone holds exactly three SES DKIM
 CNAMEs in AWS form (`<t>._domainkey.<domain>` to `<t>.dkim.amazonses.com`, `<t>` 32 lowercase
 letters or digits), else `ERROR`.

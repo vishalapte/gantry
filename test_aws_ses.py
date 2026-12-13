@@ -25,17 +25,18 @@ D = "example.com"
 TOKENS = ["a" * 32, "b" * 32, "c" * 32]
 OTHER = ["d" * 32, "e" * 32, "f" * 32]
 MX = "feedback-smtp.us-east-1.amazonses.com"
+EU_HOST = "dkim.eu-south-1.amazonses.com"
 SPF = "v=spf1 include:amazonses.com -all"
 DMARC = f"v=DMARC1; p=reject; pct=100; rua=mailto:dmarc@{D}"
 
 
-def dkim(tokens):
-    return [{"name": f"{t}._domainkey", "type": "CNAME", "content": f"{t}.dkim.amazonses.com"} for t in tokens]
+def dkim(tokens, host="dkim.amazonses.com"):
+    return [{"name": f"{t}._domainkey", "type": "CNAME", "content": f"{t}.{host}"} for t in tokens]
 
 
-def configured(tokens=TOKENS):
+def configured(tokens=TOKENS, host="dkim.amazonses.com"):
     """A zone already set up for SES: the three DKIM CNAMEs, the MAIL FROM MX and SPF, DMARC."""
-    return dkim(tokens) + [
+    return dkim(tokens, host) + [
         {"name": "hermes", "type": "MX", "content": MX, "prio": 10},
         {"name": "hermes", "type": "TXT", "content": SPF},
         {"name": "_dmarc", "type": "TXT", "content": DMARC},
@@ -43,11 +44,13 @@ def configured(tokens=TOKENS):
 
 
 class FakeSes:
-    """SESv2 as the aws CLI answers it: one identity, or none (NotFoundException)."""
+    """SESv2 as the aws CLI answers it: one identity, or none (NotFoundException). An identity it
+    creates carries `hosted_zone` as its SigningHostedZone when one is given."""
 
-    def __init__(self, identity=None, refuse=None):
+    def __init__(self, identity=None, refuse=None, hosted_zone=None):
         self.identity = identity
         self.refuse = refuse
+        self.hosted_zone = hosted_zone
         self.calls = []
 
     def __call__(self, *argv):
@@ -62,6 +65,8 @@ class FakeSes:
         if verb == "create-email-identity":
             self.identity = {"DkimAttributes": {"SigningAttributesOrigin": "AWS_SES", "Tokens": TOKENS,
                                                 "NextSigningKeyLength": value(argv, "--dkim-signing-attributes")}}
+            if self.hosted_zone:
+                self.identity["DkimAttributes"]["SigningHostedZone"] = self.hosted_zone
         elif verb == "put-email-identity-dkim-signing-attributes":
             self.identity["DkimAttributes"]["NextSigningKeyLength"] = value(argv, "--signing-attributes")
         elif verb == "put-email-identity-mail-from-attributes":
@@ -329,6 +334,21 @@ class AtSes(Run):
         self.assertEqual(self.row(out, "DKIM"), "ERROR")
         self.assertIn("--dkim differs from SES's tokens", out)
         self.assertNotIn("CNAME", " ".join(c[0] for c in self.commands(out)))
+
+    def test_apply_targets_the_signing_hosted_zone_of_the_identity_ses_created(self):
+        fake = FakeSes(hosted_zone=EU_HOST)
+        code, out = self.run_ses(fake, "--profile", "admin", "--apply")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.row(out, "DKIM"), "CREATE")
+        self.assertEqual(self.commands(out)[:3], [
+            ("CNAME", f"{t}._domainkey.{D}", f"{t}.{EU_HOST}") for t in TOKENS])
+
+    def test_cnames_at_the_signing_hosted_zone_confirm(self):
+        ident = identity()
+        ident["DkimAttributes"]["SigningHostedZone"] = EU_HOST
+        code, out = self.run_ses(FakeSes(ident), "--profile", "admin", zone=configured(host=EU_HOST))
+        self.assertEqual(self.row(out, "DKIM"), "CONFIRM")
+        self.assertEqual(code, 0, out)
 
 
 class Senders(Run):

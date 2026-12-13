@@ -12,6 +12,8 @@ says so; with --profile, SES that cannot be read (a typo, a send-only profile) i
 
 At Porkbun, the zone is read first, with porkbun.py's own client and credentials. Each record
 gets one row: DKIM (the three CNAMEs, as one set), the MAIL FROM MX, the MAIL FROM SPF, DMARC.
+The DKIM CNAME target is `<t>.<SigningHostedZone>` when SES's answer under --profile carries one,
+else `<t>.dkim.amazonses.com`.
 
     in the zone   provided          row
     no            yes               CREATE   its porkbun.py create command prints
@@ -66,6 +68,8 @@ import mail_dns  # noqa: E402
 REGION = "us-east-1"
 MAIL_FROM = "hermes"
 KEY_LENGTH = "RSA_2048_BIT"
+# The DKIM CNAME target's host when SES's answer names none (DkimAttributes.SigningHostedZone).
+DKIM_HOST = "dkim.amazonses.com"
 SPF = "v=spf1 include:amazonses.com -all"
 AWS_TOKEN = re.compile(r"[a-z0-9]{32}")
 # The same pattern as configure_eninesites.py's: lowercase labels, at least two, 253 at most.
@@ -188,11 +192,11 @@ def show(rows):
 
 
 def ses_half(args, region, mail_from):
-    """(tokens or None, True when something is pending or held, True when SES was read).
-    Prints the SES rows or the skip."""
+    """(tokens or None, the DKIM host, True when something is pending or held, True when SES was read).
+    Both come from the last identity read. Prints the SES rows or the skip."""
     if not args.profile:
         print(f"SES: skipped (no --profile; pass an AWS profile that may change SES in {args.domain}'s account)")
-        return None, False, False
+        return None, DKIM_HOST, False, False
     ses = Ses(args.profile, region, args.domain)
     try:
         identity = ses.identity()
@@ -212,8 +216,8 @@ def ses_half(args, region, mail_from):
         print(f"\nAfter apply: {len(left)} rows not ok")
         show(left)
     pending = any(r[0] != "ok" for r in rows)
-    tokens = ((identity or {}).get("DkimAttributes") or {}).get("Tokens") or None
-    return tokens, pending, True
+    dkim = (identity or {}).get("DkimAttributes") or {}
+    return dkim.get("Tokens") or None, dkim.get("SigningHostedZone") or DKIM_HOST, pending, True
 
 
 # --- the records ------------------------------------------------------------------------
@@ -239,23 +243,23 @@ def given_tokens(ses_tokens, given):
     return (list(ses_tokens or given) if ses_tokens or given else None), ""
 
 
-def zone_tokens(records, zone, domain):
-    """The tokens of the zone's SES DKIM CNAMEs: `<t>._domainkey.<domain>` -> `<t>.dkim.amazonses.com`."""
+def zone_tokens(records, zone, domain, host):
+    """The tokens of the zone's SES DKIM CNAMEs: `<t>._domainkey.<domain>` -> `<t>.<host>`."""
     under = dr.to_sub(f"_domainkey.{domain}", zone)
     found = []
     for r in records:
         token = r.sub[: -len(under) - 1] if r.type == "CNAME" and r.sub.endswith("." + under) else ""
-        if token and "." not in token and r.content == f"{token}.dkim.amazonses.com":
+        if token and "." not in token and r.content == f"{token}.{host}":
             found.append(token)
     return sorted(found)
 
 
-def dkim_row(domain, given, error, held, ses_pending, account):
+def dkim_row(domain, given, error, held, ses_pending, account, host):
     """The DKIM row: the zone's SES DKIM set against the provided tokens."""
     name = f"<token>._domainkey.{domain}"
 
     def cname(verb, token):
-        return command(account, verb, "CNAME", f"{token}._domainkey.{domain}", f"{token}.dkim.amazonses.com")
+        return command(account, verb, "CNAME", f"{token}._domainkey.{domain}", f"{token}.{host}")
 
     if error:
         return Row("ERROR", "DKIM", name, ", ".join(held) or "none in the zone", error)
@@ -290,7 +294,7 @@ def record_row(kind, rtype, name, want, held, account):
     return Row("PROMPT", kind, name, want.content + prio, f"zone holds {zone}", update=update)
 
 
-def rows(args, records, zone, tokens, error, ses_pending, region, mail_from):
+def rows(args, records, zone, tokens, host, error, ses_pending, region, mail_from):
     """The four rows, in the order a reader checks them."""
     domain, account = args.domain, args.account
 
@@ -304,7 +308,7 @@ def rows(args, records, zone, tokens, error, ses_pending, region, mail_from):
     dmarc = f"_dmarc.{domain}"
     mx = f"feedback-smtp.{region}.amazonses.com"
     return [
-        dkim_row(domain, tokens, error, zone_tokens(records, zone, domain), ses_pending, account),
+        dkim_row(domain, tokens, error, zone_tokens(records, zone, domain, host), ses_pending, account, host),
         record_row("MX", "MX", mail_from, want("MX", mail_from, mx, 10), held("MX", mail_from), account),
         record_row("SPF", "TXT", mail_from, want("TXT", mail_from, SPF),
                    held("TXT", mail_from, dr.is_spf), account),
@@ -392,11 +396,11 @@ def run(args):
     if not isinstance(region, str) or not AWS_REGION.fullmatch(region):
         raise Refusal(f"the region must be an AWS region (us-east-1): {region!r}")
 
-    ses_tokens, pending, ses_read = ses_half(args, region, mail_from)
+    ses_tokens, host, pending, ses_read = ses_half(args, region, mail_from)
     tokens, error = given_tokens([t.lower() for t in ses_tokens or ()], [t.lower() for t in args.dkim or ()])
     porkbun, zone = pb.connect(args.domain, args.account)
     porkbun.banner()
-    found = rows(args, porkbun.records(), zone, tokens, error, pending, region, mail_from)
+    found = rows(args, porkbun.records(), zone, tokens, host, error, pending, region, mail_from)
     show_rows(found, zone)
     pending = add_sender(args, known, region, mail_from, path) or pending
     statuses = {row.status for row in found}
